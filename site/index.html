@@ -133,7 +133,9 @@
                 <strong>GitHub Copilot subscription</strong>. Docker and API tokens
                 are not needed.</p>
             <h3>Homebrew</h3>
-            <pre><code>brew install --cask olohmann/tap/copilot-model-bridge</code></pre>
+            <pre><code>brew trust olohmann/tap
+brew install --cask olohmann/tap/copilot-model-bridge</code></pre>
+            <p class="small">Homebrew asks you to trust a third-party tap once before installing from it.</p>
             <h3>Disk image</h3>
             <p>Download the DMG from the latest GitHub release, then drag
                 <strong>Copilot Model Bridge</strong> to Applications. Releases are signed

@@ -268,6 +268,7 @@ Values are never inferred from model names or vendor defaults.
 <p align="center"><img src="docs/images/popover-light.png" width="380" alt="Copilot Model Bridge menu bar popover showing server status, Copilot quota and recent requests"></p>
 
 ```bash
+brew trust olohmann/tap   # Homebrew asks you to trust third-party taps once
 brew install --cask olohmann/tap/copilot-model-bridge
 ```
 
