@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
@@ -21,6 +22,9 @@ type Model struct {
 	Endpoints []string
 	Efforts   []string
 	Vision    bool
+	Hidden    bool // not in the model picker
+	Disabled  bool // policy not enabled
+	NoSchema  bool // no structured outputs
 }
 
 // ChatModel is a model served by /chat/completions.
@@ -40,26 +44,43 @@ type Request struct {
 type Server struct {
 	*httptest.Server
 	requests chan Request
+	mu       sync.Mutex
+	models   []Model
+}
+
+// SetModels replaces the catalog served by GET /models.
+func (s *Server) SetModels(models []Model) {
+	s.mu.Lock()
+	s.models = models
+	s.mu.Unlock()
 }
 
 // NewServer starts a fake API that lists models and answers POST
 // /chat/completions, /responses and /v1/messages with respond.
 func NewServer(t testing.TB, models []Model, respond http.HandlerFunc) *Server {
 	t.Helper()
-	s := &Server{requests: make(chan Request, 64)}
+	s := &Server{requests: make(chan Request, 64), models: models}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /models", func(w http.ResponseWriter, r *http.Request) {
-		data := make([]map[string]any, 0, len(models))
-		for _, m := range models {
-			data = append(data, map[string]any{
-				"id": m.ID, "name": strings.ToUpper(m.ID), "vendor": "Test",
-				"model_picker_enabled": true, "supported_endpoints": m.Endpoints,
+		s.mu.Lock()
+		current := s.models
+		s.mu.Unlock()
+		data := make([]map[string]any, 0, len(current))
+		for _, m := range current {
+			entry := map[string]any{
+				"id": m.ID, "name": strings.ToUpper(m.ID), "vendor": "Test", "version": m.ID + "-2026",
+				"model_picker_enabled": !m.Hidden, "supported_endpoints": m.Endpoints,
 				"capabilities": map[string]any{
-					"type":     "chat",
-					"limits":   map[string]any{"max_context_window_tokens": 1000},
-					"supports": map[string]any{"vision": m.Vision, "tool_calls": true, "reasoning_effort": m.Efforts},
+					"type":   "chat",
+					"limits": map[string]any{"max_context_window_tokens": 1000, "max_output_tokens": 100},
+					"supports": map[string]any{"vision": m.Vision, "tool_calls": true, "parallel_tool_calls": true,
+						"structured_outputs": !m.NoSchema, "reasoning_effort": m.Efforts},
 				},
-			})
+			}
+			if m.Disabled {
+				entry["policy"] = map[string]any{"state": "unconfigured"}
+			}
+			data = append(data, entry)
 		}
 		writeJSON(w, map[string]any{"data": data})
 	})

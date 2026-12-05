@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,13 +44,16 @@ func (o HandlerOptions) budget() time.Duration {
 type chatClient interface {
 	ResolveModel(string) string
 	ChatCompletion(context.Context, map[string]json.RawMessage) (*wrapper.Stream, error)
+	LookupModel(ctx context.Context, id string) (wrapper.Model, bool, error)
 }
 
 // completion is the result of one request.
 type completion struct {
-	content string
-	finish  string
-	usage   *wrapper.Usage
+	content   string
+	thinking  string
+	toolCalls []ToolCall
+	finish    string
+	usage     *wrapper.Usage
 }
 
 // doneReason maps the finish reason to Ollama's done_reason.
@@ -68,32 +73,164 @@ func (c completion) evalCounts() (prompt, eval int) {
 	return int(c.usage.InputTokens), int(c.usage.OutputTokens)
 }
 
+// request is an Ollama chat or generate request in the form both share.
+type request struct {
+	model    string
+	messages []Message
+	tools    json.RawMessage
+	options  *Options
+	format   json.RawMessage
+	think    json.RawMessage
+}
+
+// errBadRequest marks a request this server rejects with a 400.
+type errBadRequest struct{ msg string }
+
+func (e *errBadRequest) Error() string { return e.msg }
+
+func badRequest(format string, args ...any) error {
+	return &errBadRequest{fmt.Sprintf(format, args...)}
+}
+
 // requestBody builds the Copilot chat completion request for an Ollama
-// request: messages map one-to-one; options map to their OpenAI equivalents.
-func requestBody(model string, messages []Message, opts *Options, format string) map[string]any {
-	msgs := make([]map[string]any, 0, len(messages))
-	for _, m := range messages {
-		msgs = append(msgs, map[string]any{"role": m.Role, "content": messageContent(m)})
+// request. It reports whether thinking text was requested.
+func requestBody(ctx context.Context, client chatClient, r request) (map[string]any, bool, error) {
+	msgs, err := chatMessages(r.messages)
+	if err != nil {
+		return nil, false, err
 	}
-	body := map[string]any{"model": model, "messages": msgs}
-	if opts != nil {
-		if opts.Temperature != nil {
-			body["temperature"] = *opts.Temperature
+	body := map[string]any{"model": r.model, "messages": msgs}
+	if len(r.tools) > 0 && string(r.tools) != "null" {
+		body["tools"] = r.tools
+	}
+	if o := r.options; o != nil {
+		if o.Temperature != nil {
+			body["temperature"] = *o.Temperature
 		}
-		if opts.TopP != nil {
-			body["top_p"] = *opts.TopP
+		if o.TopP != nil {
+			body["top_p"] = *o.TopP
 		}
-		if opts.NumPredict != nil && *opts.NumPredict > 0 {
-			body["max_tokens"] = *opts.NumPredict
+		if o.NumPredict != nil && *o.NumPredict > 0 {
+			body["max_tokens"] = *o.NumPredict
 		}
-		if len(opts.Stop) > 0 {
-			body["stop"] = opts.Stop
+		if len(o.Stop) > 0 {
+			body["stop"] = o.Stop
 		}
 	}
-	if format == "json" {
+	if err := applyFormat(body, r.format); err != nil {
+		return nil, false, err
+	}
+	thinking, err := applyThink(ctx, client, body, r.model, r.think)
+	return body, thinking, err
+}
+
+// applyFormat maps format "json" or a JSON schema to response_format.
+func applyFormat(body map[string]any, format json.RawMessage) error {
+	f := strings.TrimSpace(string(format))
+	switch {
+	case f == "" || f == "null" || f == `""`:
+		return nil
+	case f == `"json"`:
 		body["response_format"] = map[string]string{"type": "json_object"}
+	case strings.HasPrefix(f, "{"):
+		body["response_format"] = map[string]any{"type": "json_schema",
+			"json_schema": map[string]any{"name": "response", "schema": format}}
+	default:
+		return badRequest("format must be \"json\" or a JSON schema object")
 	}
-	return body
+	return nil
+}
+
+// applyThink maps think to reasoning_effort: a level is passed through, true
+// keeps the model's default effort, false turns reasoning off where the model
+// allows it. It reports whether thinking text should be returned.
+func applyThink(ctx context.Context, client chatClient, body map[string]any, model string, think json.RawMessage) (bool, error) {
+	t := strings.TrimSpace(string(think))
+	if t == "" || t == "null" {
+		return false, nil
+	}
+	m, listed, err := client.LookupModel(ctx, model)
+	if err != nil || !listed {
+		// Copilot reports the unknown model.
+		return t != "false", nil
+	}
+	switch t {
+	case "true":
+		if len(m.ReasoningEfforts) == 0 {
+			return false, badRequest("%q does not support thinking", model)
+		}
+		return true, nil
+	case "false":
+		if slices.Contains(m.ReasoningEfforts, "none") {
+			body["reasoning_effort"] = "none"
+		}
+		return false, nil
+	}
+	var level string
+	if json.Unmarshal(think, &level) != nil {
+		return false, badRequest("think must be true, false or a level")
+	}
+	if len(m.ReasoningEfforts) == 0 {
+		return false, badRequest("%q does not support thinking", model)
+	}
+	body["reasoning_effort"] = level
+	return true, nil
+}
+
+// chatMessages converts Ollama messages to OpenAI ones. Tool calls get IDs
+// when the client sent none, and tool results are matched to them by ID, by
+// tool name or in order.
+func chatMessages(messages []Message) ([]map[string]any, error) {
+	type pending struct {
+		id, name string
+		answered bool
+	}
+	var calls []pending
+	out := make([]map[string]any, 0, len(messages))
+	for i, m := range messages {
+		msg := map[string]any{"role": m.Role, "content": messageContent(m)}
+		switch m.Role {
+		case "assistant":
+			calls = calls[:0]
+			if len(m.ToolCalls) > 0 {
+				tcs := make([]map[string]any, 0, len(m.ToolCalls))
+				for j, tc := range m.ToolCalls {
+					id := tc.ID
+					if id == "" {
+						id = fmt.Sprintf("call_%d_%d", i, j)
+					}
+					args, err := json.Marshal(tc.Function.Arguments)
+					if err != nil || tc.Function.Arguments == nil {
+						args = []byte("{}")
+					}
+					tcs = append(tcs, map[string]any{"id": id, "type": "function",
+						"function": map[string]string{"name": tc.Function.Name, "arguments": string(args)}})
+					calls = append(calls, pending{id: id, name: tc.Function.Name})
+				}
+				msg["tool_calls"] = tcs
+				if m.Content == "" {
+					msg["content"] = nil
+				}
+			}
+		case "tool":
+			id := ""
+			for k := range calls {
+				c := &calls[k]
+				if c.answered || (m.ToolCallID != "" && c.id != m.ToolCallID) ||
+					(m.ToolCallID == "" && m.ToolName != "" && c.name != m.ToolName) {
+					continue
+				}
+				c.answered, id = true, c.id
+				break
+			}
+			if id == "" {
+				return nil, badRequest("tool message %d has no matching tool call in the preceding assistant message", i)
+			}
+			msg["tool_call_id"] = id
+		}
+		out = append(out, msg)
+	}
+	return out, nil
 }
 
 // messageContent returns the text, or content parts when the message carries
@@ -121,9 +258,10 @@ func messageContent(m Message) any {
 // errDownstream marks a failure to deliver output to the client.
 var errDownstream = errors.New("failed to deliver the response to the client")
 
-// complete runs a chat completion. onDelta, when non-nil, receives text as it
-// arrives; an error from it aborts the completion.
-func complete(ctx context.Context, client chatClient, body map[string]any, onDelta func(string) error) (completion, error) {
+// complete runs a chat completion. onDelta, when non-nil, receives content
+// and thinking text as it arrives; an error from it aborts the completion.
+// Thinking text is kept only when wantThinking is set.
+func complete(ctx context.Context, client chatClient, body map[string]any, wantThinking bool, onDelta func(content, thinking string) error) (completion, error) {
 	raw := make(map[string]json.RawMessage, len(body))
 	for k, v := range body {
 		data, err := json.Marshal(v)
@@ -143,7 +281,9 @@ func complete(ctx context.Context, client chatClient, body map[string]any, onDel
 	var result completion
 	// Usage is a running total; meter the last report, also on failure.
 	defer func() { wrapper.RecordUsage(ctx, model, result.usage) }()
-	var content strings.Builder
+	var content, thinking strings.Builder
+	var calls []ToolCall
+	var args []strings.Builder
 	for {
 		chunk, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -156,28 +296,68 @@ func complete(ctx context.Context, client chatClient, body map[string]any, onDel
 		if chunk.Usage != nil {
 			result.usage = chunk.Usage
 		}
-		if text := chunk.Content + chunk.Refusal; text != "" {
+		text, reasoning := chunk.Content+chunk.Refusal, ""
+		if wantThinking {
+			reasoning = chunk.Reasoning
+		}
+		if text != "" || reasoning != "" || chunk.Reasoning != "" || len(chunk.ToolCalls) > 0 {
 			tracker.FirstToken()
+		}
+		if text != "" || reasoning != "" {
 			content.WriteString(text)
+			thinking.WriteString(reasoning)
 			if onDelta != nil {
-				if err := onDelta(text); err != nil {
+				if err := onDelta(text, reasoning); err != nil {
 					return completion{}, errors.Join(errDownstream, err)
 				}
 			}
+		}
+		for _, tc := range chunk.ToolCalls {
+			if tc.Index < 0 || tc.Index >= maxToolCalls {
+				continue
+			}
+			for len(calls) <= tc.Index {
+				calls = append(calls, ToolCall{Function: ToolCallFunction{Index: len(calls)}})
+				args = append(args, strings.Builder{})
+			}
+			if tc.ID != "" {
+				calls[tc.Index].ID = tc.ID
+			}
+			calls[tc.Index].Function.Name += tc.Name
+			args[tc.Index].WriteString(tc.Arguments)
 		}
 		if chunk.FinishReason != "" {
 			result.finish = chunk.FinishReason
 		}
 	}
-	result.content = content.String()
+	for i := range calls {
+		// Ollama clients expect arguments as an object.
+		obj := map[string]any{}
+		if a := strings.TrimSpace(args[i].String()); a != "" {
+			if err := json.Unmarshal([]byte(a), &obj); err != nil {
+				return completion{}, &wrapper.Error{Status: http.StatusBadGateway, Type: "server_error",
+					Message: fmt.Sprintf("model returned invalid arguments for tool %q", calls[i].Function.Name)}
+			}
+		}
+		calls[i].Function.Arguments = obj
+		tracker.ToolCall(calls[i].Function.Name)
+	}
+	result.content, result.thinking, result.toolCalls = content.String(), thinking.String(), calls
 	return result, nil
 }
+
+// maxToolCalls bounds the tool-call index accepted from upstream.
+const maxToolCalls = 256
 
 // classify maps a completion error to an HTTP status, client message and
 // error type for activity tracking.
 func classify(ctx context.Context, err error) (status int, message, errType string) {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return http.StatusGatewayTimeout, "chat completion timed out", "completion_timeout"
+	}
+	var bad *errBadRequest
+	if errors.As(err, &bad) {
+		return http.StatusBadRequest, bad.msg, "invalid_request_error"
 	}
 	if e, ok := wrapper.AsError(err); ok {
 		status = e.Status
@@ -293,6 +473,18 @@ func writeFailure(ctx context.Context, w http.ResponseWriter, s *stream, err err
 		return
 	}
 	WriteError(w, status, message)
+}
+
+// thinkLabel renders think for the activity record's reasoning effort.
+func thinkLabel(think json.RawMessage) string {
+	var level string
+	if json.Unmarshal(think, &level) == nil {
+		return level
+	}
+	if string(think) == "true" {
+		return "default"
+	}
+	return ""
 }
 
 // recordAttachments meters the images attached to a request.

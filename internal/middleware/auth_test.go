@@ -121,3 +121,16 @@ func TestAuth_CustomExemptPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestAuth_XAPIKey(t *testing.T) {
+	h := middleware.Auth("secret")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	for key, want := range map[string]int{"secret": http.StatusOK, "wrong": http.StatusUnauthorized} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		req.Header.Set("x-api-key", key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Errorf("x-api-key %q: status %d, want %d", key, rec.Code, want)
+		}
+	}
+}

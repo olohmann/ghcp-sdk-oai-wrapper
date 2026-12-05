@@ -30,7 +30,8 @@ type Config struct {
 	// GitHubToken authenticates to Copilot. When empty, the GitHub CLI's token
 	// (`gh auth token`) is used.
 	GitHubToken string
-	// Mode selects the API surface: "openai" or "ollama".
+	// Mode is deprecated and ignored: all APIs are served. Kept to warn
+	// deployments that still set MODE or --mode.
 	Mode string
 	// DefaultModel is the model used when a request does not specify one.
 	DefaultModel string
@@ -63,7 +64,7 @@ func Load() *Config {
 		APIKey:            os.Getenv("API_KEY"),
 		LogLevel:          strings.ToLower(envOrDefault("LOG_LEVEL", "info")),
 		GitHubToken:       os.Getenv("GITHUB_TOKEN"),
-		Mode:              strings.ToLower(envOrDefault("MODE", "openai")),
+		Mode:              strings.ToLower(os.Getenv("MODE")),
 		DefaultModel:      envOrDefault("DEFAULT_MODEL", DefaultModel),
 		CompletionTimeout: envPositiveDurationOrDefault("COMPLETION_TIMEOUT", DefaultCompletionTimeout),
 		SSEKeepAlive:      envDurationOrDefault("SSE_KEEPALIVE_INTERVAL", DefaultSSEKeepAlive),

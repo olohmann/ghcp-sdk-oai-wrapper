@@ -69,6 +69,8 @@ type Client struct {
 	mu     sync.Mutex
 	apiURL string
 
+	history catalogHistory // guarded by catalogMu
+
 	catalogMu    sync.Mutex
 	catalog      []Model
 	catalogAt    time.Time
@@ -233,26 +235,66 @@ func (c *Client) getGitHub(ctx context.Context, path string, v any) error {
 
 // Model is a chat model from the Copilot catalog.
 type Model struct {
-	ID               string
-	Name             string
-	Vendor           string
-	ContextWindow    *int
-	MaxOutputTokens  *int
-	Vision           bool
-	ToolCalls        bool
-	ReasoningEfforts []string
-	Endpoints        []string
+	ID                string
+	Name              string
+	Vendor            string
+	Version           string
+	Preview           bool
+	ContextWindow     *int
+	MaxPromptTokens   *int
+	MaxOutputTokens   *int
+	Vision            bool
+	ToolCalls         bool
+	ParallelToolCalls bool
+	StructuredOutputs bool
+	ReasoningEfforts  []string
+	Endpoints         []string
+	Status            ModelStatus
+	// FirstSeen is when this server first saw the model in the catalog.
+	FirstSeen time.Time
 }
+
+// ModelStatus is how a catalog model is available to the account.
+type ModelStatus string
+
+const (
+	// StatusAvailable models are in the account's model picker.
+	StatusAvailable ModelStatus = "available"
+	// StatusHidden models are served but not offered in the model picker
+	// (utility, legacy or pinned versions).
+	StatusHidden ModelStatus = "hidden"
+	// StatusDisabled models need to be enabled in the account's Copilot
+	// policy settings first.
+	StatusDisabled ModelStatus = "disabled"
+)
 
 // Supports reports whether the model accepts the given API endpoint, e.g.
 // "/chat/completions" or "/responses".
 func (m Model) Supports(endpoint string) bool { return slices.Contains(m.Endpoints, endpoint) }
+
+// API is the upstream API this server uses for chat requests to the model:
+// "chat_completions" or "responses". Empty when it supports neither.
+func (m Model) API() string {
+	switch {
+	case m.Supports("/chat/completions"):
+		return "chat_completions"
+	case m.Supports("/responses"):
+		return "responses"
+	}
+	return ""
+}
+
+// SupportsFiles reports whether file content parts (PDF, text) can be sent:
+// they go through the Responses or Messages API.
+func (m Model) SupportsFiles() bool { return m.Supports("/responses") || m.Supports("/v1/messages") }
 
 type catalogResponse struct {
 	Data []struct {
 		ID                 string   `json:"id"`
 		Name               string   `json:"name"`
 		Vendor             string   `json:"vendor"`
+		Version            string   `json:"version"`
+		Preview            bool     `json:"preview"`
 		ModelPickerEnabled bool     `json:"model_picker_enabled"`
 		SupportedEndpoints []string `json:"supported_endpoints"`
 		Policy             *struct {
@@ -262,20 +304,39 @@ type catalogResponse struct {
 			Type   string `json:"type"`
 			Limits struct {
 				MaxContextWindowTokens *int `json:"max_context_window_tokens"`
+				MaxPromptTokens        *int `json:"max_prompt_tokens"`
 				MaxOutputTokens        *int `json:"max_output_tokens"`
 			} `json:"limits"`
 			Supports struct {
-				Vision          bool     `json:"vision"`
-				ToolCalls       bool     `json:"tool_calls"`
-				ReasoningEffort []string `json:"reasoning_effort"`
+				Vision            bool     `json:"vision"`
+				ToolCalls         bool     `json:"tool_calls"`
+				ParallelToolCalls bool     `json:"parallel_tool_calls"`
+				StructuredOutputs bool     `json:"structured_outputs"`
+				ReasoningEffort   []string `json:"reasoning_effort"`
 			} `json:"supports"`
 		} `json:"capabilities"`
 	} `json:"data"`
 }
 
-// ListModels returns the chat models available to the account, cached for
-// ten minutes. Every successful refresh also updates metric model labels.
+// ListModels returns the chat models in the account's model picker, cached
+// for ten minutes. Every successful refresh also updates metric model labels.
 func (c *Client) ListModels(ctx context.Context) ([]Model, error) {
+	all, err := c.models(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	available := make([]Model, 0, len(all))
+	for _, m := range all {
+		if m.Status == StatusAvailable {
+			available = append(available, m)
+		}
+	}
+	return available, nil
+}
+
+// ListAllModels returns every chat model in the catalog, including hidden and
+// policy-disabled ones; see Model.Status.
+func (c *Client) ListAllModels(ctx context.Context) ([]Model, error) {
 	return c.models(ctx, false)
 }
 
@@ -355,33 +416,49 @@ func (c *Client) refreshCatalogLocked() <-chan struct{} {
 
 // setCatalogLocked stores a fetched catalog. Caller holds catalogMu.
 func (c *Client) setCatalogLocked(cat *catalogResponse) {
+	now := time.Now()
 	models := make([]Model, 0, len(cat.Data))
 	for _, m := range cat.Data {
-		if m.Capabilities.Type != "chat" || !m.ModelPickerEnabled {
+		if m.Capabilities.Type != "chat" {
 			continue
 		}
-		if m.Policy != nil && m.Policy.State != "" && m.Policy.State != "enabled" {
-			continue
+		status := StatusAvailable
+		switch {
+		case m.Policy != nil && m.Policy.State != "" && m.Policy.State != "enabled":
+			status = StatusDisabled
+		case !m.ModelPickerEnabled:
+			status = StatusHidden
 		}
 		models = append(models, Model{
-			ID:               m.ID,
-			Name:             m.Name,
-			Vendor:           m.Vendor,
-			ContextWindow:    m.Capabilities.Limits.MaxContextWindowTokens,
-			MaxOutputTokens:  m.Capabilities.Limits.MaxOutputTokens,
-			Vision:           m.Capabilities.Supports.Vision,
-			ToolCalls:        m.Capabilities.Supports.ToolCalls,
-			ReasoningEfforts: m.Capabilities.Supports.ReasoningEffort,
-			Endpoints:        m.SupportedEndpoints,
+			ID:                m.ID,
+			Name:              m.Name,
+			Vendor:            m.Vendor,
+			Version:           m.Version,
+			Preview:           m.Preview,
+			ContextWindow:     m.Capabilities.Limits.MaxContextWindowTokens,
+			MaxPromptTokens:   m.Capabilities.Limits.MaxPromptTokens,
+			MaxOutputTokens:   m.Capabilities.Limits.MaxOutputTokens,
+			Vision:            m.Capabilities.Supports.Vision,
+			ToolCalls:         m.Capabilities.Supports.ToolCalls,
+			ParallelToolCalls: m.Capabilities.Supports.ParallelToolCalls,
+			StructuredOutputs: m.Capabilities.Supports.StructuredOutputs,
+			ReasoningEfforts:  m.Capabilities.Supports.ReasoningEffort,
+			Endpoints:         m.SupportedEndpoints,
+			Status:            status,
 		})
 	}
-	c.catalog, c.catalogAt = models, time.Now()
+	c.history.update(models, now, c.logger)
+	c.catalog, c.catalogAt = models, now
 	ids := make([]string, 0, len(models))
+	available := 0
 	for _, m := range models {
 		ids = append(ids, m.ID)
+		if m.Status == StatusAvailable {
+			available++
+		}
 	}
 	metrics.SetKnownModels(ids)
-	c.setModelCount(len(ids))
+	c.setModelCount(available)
 }
 
 func (c *Client) fetchCatalog(ctx context.Context) (*catalogResponse, error) {

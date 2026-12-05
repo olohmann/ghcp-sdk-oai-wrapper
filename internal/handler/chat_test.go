@@ -154,21 +154,49 @@ func TestChatCompletions_RejectsBareToolResults(t *testing.T) {
 	}
 }
 
-func TestModels_MapsCatalog(t *testing.T) {
+func TestModels_CatalogForOpenAIAndAnthropicClients(t *testing.T) {
 	srv := copilottest.NewServer(t, []copilottest.Model{
-		{ID: "vision-reasoner", Endpoints: []string{"/chat/completions"}, Efforts: []string{"low", "high"}, Vision: true},
+		{ID: "vision-reasoner", Endpoints: []string{"/chat/completions", "/v1/messages"}, Efforts: []string{"low", "high"}, Vision: true},
 		copilottest.ChatModel("plain"),
+		{ID: "hidden", Endpoints: []string{"/responses"}, Hidden: true},
 	}, nil)
-	rec := httptest.NewRecorder()
-	Models(srv.Client(t), silentLogger()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
-	var resp oai.ModelListResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || len(resp.Data) != 2 {
-		t.Fatalf("%d: %s", rec.Code, rec.Body.String())
+	client := srv.Client(t)
+	get := func(path string, header ...string) (int, oai.ModelListResponse, string) {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if len(header) == 2 {
+			req.Header.Set(header[0], header[1])
+		}
+		rec := httptest.NewRecorder()
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/models", Models(client, silentLogger()))
+		mux.HandleFunc("GET /v1/models/{id}", Model(client, silentLogger()))
+		mux.ServeHTTP(rec, req)
+		var resp oai.ModelListResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		return rec.Code, resp, rec.Body.String()
 	}
-	m := resp.Data[0]
-	if m.ID != "vision-reasoner" || !m.SupportsVision || !m.SupportsReasoningEffort || len(m.SupportedReasoningEfforts) != 2 ||
-		*m.ContextWindow != 1000 || resp.Data[1].SupportsReasoningEffort {
-		t.Fatalf("models = %+v", resp.Data)
+
+	_, list, body := get("/v1/models")
+	if len(list.Data) != 2 || list.Object != "list" || list.HasMore || *list.FirstID != "vision-reasoner" || *list.LastID != "plain" {
+		t.Fatalf("default list: %s", body)
+	}
+	m := list.Data[0]
+	if m.Object != "model" || m.Type != "model" || m.Created == 0 || m.CreatedAt == "" || m.DisplayName != "VISION-REASONER" ||
+		!m.SupportsVision || !m.SupportsFiles || m.API != "chat_completions" || *m.MaxOutputTokens != 100 || m.Status != "available" {
+		t.Fatalf("model = %+v", m)
+	}
+
+	if _, all, _ := get("/v1/models?all=true"); len(all.Data) != 3 || all.Data[2].Status != "hidden" || all.Data[2].API != "responses" {
+		t.Fatalf("all = %+v", all.Data)
+	}
+	if _, anth, _ := get("/v1/models", "anthropic-version", "2023-06-01"); len(anth.Data) != 1 || anth.Data[0].ID != "vision-reasoner" {
+		t.Fatalf("anthropic list = %+v", anth.Data)
+	}
+	if code, _, body := get("/v1/models/hidden"); code != 200 || !strings.Contains(body, `"id":"hidden"`) {
+		t.Fatalf("retrieve: %d %s", code, body)
+	}
+	if code, _, body := get("/v1/models/nope"); code != 404 || !strings.Contains(body, `"type":"not_found_error"`) || !strings.Contains(body, `"message"`) {
+		t.Fatalf("retrieve unknown: %d %s", code, body)
 	}
 }
 

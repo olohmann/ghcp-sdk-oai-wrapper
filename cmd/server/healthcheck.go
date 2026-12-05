@@ -9,11 +9,8 @@ import (
 
 // healthURL returns the local endpoint that indicates readiness for mode.
 // Wildcard and empty hosts are probed via the IPv4 loopback address.
-func healthURL(host, port, mode string) string {
+func healthURL(host, port string) string {
 	path := "/healthz"
-	if mode == "ollama" {
-		path = "/"
-	}
 	switch host {
 	case "", "0.0.0.0", "::":
 		host = "127.0.0.1"

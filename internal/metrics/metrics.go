@@ -53,11 +53,33 @@ var (
 		Help: "Billed Copilot cost in AI units, as reported per request.",
 	}, []string{"model"})
 
+	ModelsAvailable = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "copilot_models",
+		Help: "Chat models in the Copilot catalog, by status (available, hidden, disabled).",
+	}, []string{"status"})
+
+	ModelCatalogChangesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "copilot_model_catalog_changes_total",
+		Help: "Models added to or removed from the Copilot catalog, or whose status changed, since start.",
+	}, []string{"change"})
+
 	ImageAttachmentsTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "copilot_image_attachments_total",
 		Help: "Total number of image attachments processed.",
 	})
 )
+
+// SetModelsAvailable sets the number of catalog models with a status.
+func SetModelsAvailable(status string, n int) {
+	ModelsAvailable.WithLabelValues(status).Set(float64(n))
+}
+
+// RecordModelChanges counts catalog changes.
+func RecordModelChanges(added, removed, statusChanged int) {
+	ModelCatalogChangesTotal.WithLabelValues("added").Add(float64(added))
+	ModelCatalogChangesTotal.WithLabelValues("removed").Add(float64(removed))
+	ModelCatalogChangesTotal.WithLabelValues("status").Add(float64(statusChanged))
+}
 
 // tokenTypes are the label values of copilot_tokens_total.
 var tokenTypes = []string{"input", "cache_read", "cache_write", "output", "reasoning"}
@@ -193,18 +215,24 @@ func (rw *responseWriter) Flush() {
 // normalizePath maps request paths to label-safe metric paths.
 func normalizePath(path string) string {
 	switch path {
-	case "/healthz",
+	case "/", "/healthz", "/models", "/openapi.json",
 		"/v1/models",
 		"/v1/chat/completions",
+		"/v1/responses",
+		"/v1/messages",
+		"/v1/messages/count_tokens",
 		"/api/chat",
 		"/api/generate",
 		"/api/tags",
 		"/api/show",
+		"/api/ps",
 		"/api/version":
 		return path
-	default:
-		return "/other"
 	}
+	if strings.HasPrefix(path, "/v1/models/") {
+		return "/v1/models/{id}"
+	}
+	return "/other"
 }
 
 // Middleware returns HTTP middleware that records request metrics.

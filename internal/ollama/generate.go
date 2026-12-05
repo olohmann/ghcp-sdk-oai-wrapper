@@ -24,7 +24,7 @@ func Generate(client chatClient, logger *slog.Logger, opts HandlerOptions) http.
 			return
 		}
 		req.Model = client.ResolveModel(req.Model)
-		observe.From(r.Context()).SetRequest(req.Model, req.IsStreaming(), "")
+		observe.From(r.Context()).SetRequest(req.Model, req.IsStreaming(), thinkLabel(req.Think))
 		if req.Model == "" {
 			WriteError(w, http.StatusBadRequest, "model is required")
 			return
@@ -33,15 +33,17 @@ func Generate(client chatClient, logger *slog.Logger, opts HandlerOptions) http.
 			WriteError(w, http.StatusBadRequest, "prompt is required")
 			return
 		}
+		if req.Raw || req.Suffix != "" {
+			// Copilot models have no raw prompt templates or fill-in-the-middle.
+			WriteError(w, http.StatusBadRequest, "raw and suffix are not supported")
+			return
+		}
 
 		ctx, cancel := context.WithTimeout(r.Context(), opts.budget())
 		defer cancel()
 
 		reqLogger := logger.With("remote_addr", r.RemoteAddr, "user_agent", r.UserAgent())
-		reqLogger.Info("ollama generate request",
-			"model", req.Model,
-			"stream", req.IsStreaming(),
-		)
+		reqLogger.Info("ollama generate request", "model", req.Model, "stream", req.IsStreaming())
 
 		var messages []Message
 		if req.System != "" {
@@ -49,11 +51,17 @@ func Generate(client chatClient, logger *slog.Logger, opts HandlerOptions) http.
 		}
 		messages = append(messages, Message{Role: "user", Content: req.Prompt, Images: req.Images})
 		recordAttachments(r.Context(), len(req.Images))
-		body := requestBody(req.Model, messages, req.Options, req.Format)
 		start := time.Now()
+		body, thinking, err := requestBody(ctx, client, request{
+			model: req.Model, messages: messages, options: req.Options, format: req.Format, think: req.Think,
+		})
+		if err != nil {
+			writeFailure(ctx, w, nil, err, req.Model, req.IsStreaming(), start, reqLogger)
+			return
+		}
 
 		if !req.IsStreaming() {
-			res, err := complete(ctx, client, body, nil)
+			res, err := complete(ctx, client, body, thinking, nil)
 			if err != nil {
 				writeFailure(ctx, w, nil, err, req.Model, false, start, reqLogger)
 				return
@@ -64,6 +72,7 @@ func Generate(client chatClient, logger *slog.Logger, opts HandlerOptions) http.
 				Model:         req.Model,
 				CreatedAt:     NowRFC3339Milli(),
 				Response:      res.content,
+				Thinking:      res.thinking,
 				Done:          true,
 				DoneReason:    res.doneReason(),
 				TotalDuration: duration.Nanoseconds(),
@@ -75,11 +84,12 @@ func Generate(client chatClient, logger *slog.Logger, opts HandlerOptions) http.
 
 		s := newStream(w)
 		defer s.close()
-		res, err := complete(ctx, client, body, func(delta string) error {
+		res, err := complete(ctx, client, body, thinking, func(content, thinking string) error {
 			return s.write(GenerateStreamChunk{
 				Model:     req.Model,
 				CreatedAt: NowRFC3339Milli(),
-				Response:  delta,
+				Response:  content,
+				Thinking:  thinking,
 			})
 		})
 		if err != nil {

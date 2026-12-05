@@ -130,7 +130,8 @@ func checkUnsupported(req *chatRequest, unsupported func(string) error, rejectSt
 
 // toResponsesRequest translates a Chat Completions request into a streaming
 // Responses API request.
-func toResponsesRequest(body map[string]json.RawMessage) (map[string]any, error) {
+// summaries requests reasoning summaries; set it for reasoning models only.
+func toResponsesRequest(body map[string]json.RawMessage, summaries bool) (map[string]any, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, invalidRequest("invalid request")
@@ -196,8 +197,17 @@ func toResponsesRequest(body map[string]json.RawMessage) (map[string]any, error)
 	if req.ParallelToolCalls != nil {
 		out["parallel_tool_calls"] = *req.ParallelToolCalls
 	}
+	reasoning := map[string]string{}
 	if req.ReasoningEffort != nil {
-		out["reasoning"] = map[string]string{"effort": *req.ReasoningEffort}
+		reasoning["effort"] = *req.ReasoningEffort
+	}
+	if summaries {
+		// Summaries are the only reasoning text the Responses API returns;
+		// request them like the Chat Completions API's reasoning_text.
+		reasoning["summary"] = "auto"
+	}
+	if len(reasoning) > 0 {
+		out["reasoning"] = reasoning
 	}
 	if req.Temperature != nil {
 		out["temperature"] = *req.Temperature
@@ -223,9 +233,12 @@ func toResponsesRequest(body map[string]json.RawMessage) (map[string]any, error)
 			if rf.JSONSchema.Description != "" {
 				format["description"] = rf.JSONSchema.Description
 			}
+			// /responses defaults to strict; Chat Completions does not.
+			strict := false
 			if rf.JSONSchema.Strict != nil {
-				format["strict"] = *rf.JSONSchema.Strict
+				strict = *rf.JSONSchema.Strict
 			}
+			format["strict"] = strict
 			out["text"] = map[string]any{"format": format}
 		default:
 			return nil, unsupported("response_format " + rf.Type)
@@ -370,6 +383,8 @@ func (d *responsesDecoder) decode(data []byte) ([]Chunk, bool, error) {
 		return []Chunk{{Content: ev.Delta}}, false, nil
 	case "response.refusal.delta":
 		return []Chunk{{Refusal: ev.Delta}}, false, nil
+	case "response.reasoning_summary_text.delta":
+		return []Chunk{{Reasoning: ev.Delta}}, false, nil
 	case "response.output_item.added":
 		if ev.Item == nil || ev.Item.Type != "function_call" {
 			return nil, false, nil

@@ -176,6 +176,9 @@ type Message struct {
 	Name    string         `json:"name,omitempty"`
 	// Refusal is set on assistant messages when the model refused.
 	Refusal *string `json:"refusal,omitempty"`
+	// ReasoningContent is the model's reasoning text, as in DeepSeek-style
+	// APIs; clients that don't know the field ignore it.
+	ReasoningContent *string `json:"reasoning_content,omitempty"`
 	// ToolCalls is set on assistant messages that invoke tools.
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 	// ToolCallID links a role:"tool" message back to the originating tool call.
@@ -185,10 +188,12 @@ type Message struct {
 // DeltaMessage represents a streaming delta with correct omitempty semantics.
 // Unlike Message, fields are omitted when not set (matching the OpenAI SSE format).
 type DeltaMessage struct {
-	Role      string          `json:"role,omitempty"`
-	Content   *string         `json:"content,omitempty"`
-	Refusal   *string         `json:"refusal,omitempty"`
-	ToolCalls []ToolCallDelta `json:"tool_calls,omitempty"`
+	Role    string  `json:"role,omitempty"`
+	Content *string `json:"content,omitempty"`
+	Refusal *string `json:"refusal,omitempty"`
+	// ReasoningContent carries reasoning text; see Message.
+	ReasoningContent *string         `json:"reasoning_content,omitempty"`
+	ToolCalls        []ToolCallDelta `json:"tool_calls,omitempty"`
 }
 
 // ToolCallDelta is a streaming fragment of a tool call. Index identifies which
@@ -255,24 +260,48 @@ type ChatCompletionChunk struct {
 	SystemFingerprint string   `json:"system_fingerprint,omitempty"`
 }
 
-// ModelObject represents a model in the OpenAI models list response.
+// ModelObject is a model in GET /v1/models. It carries the fields of both the
+// OpenAI and the Anthropic model object, so either SDK parses it; the other
+// fields are extensions with Copilot catalog metadata.
 type ModelObject struct {
-	ID                        string   `json:"id"`
-	Object                    string   `json:"object"`
-	Created                   int64    `json:"created"`
-	OwnedBy                   string   `json:"owned_by"`
+	ID      string `json:"id"`
+	Object  string `json:"object"`   // OpenAI: "model"
+	Type    string `json:"type"`     // Anthropic: "model"
+	Created int64  `json:"created"`  // OpenAI: Unix seconds
+	OwnedBy string `json:"owned_by"` // OpenAI
+	// CreatedAt is the Anthropic RFC 3339 time. Like Created, it is when this
+	// server first saw the model; Copilot publishes no release dates.
+	CreatedAt   string `json:"created_at"`
+	DisplayName string `json:"display_name"` // Anthropic
+
 	Name                      string   `json:"name,omitempty"`
+	Vendor                    string   `json:"vendor,omitempty"`
+	Version                   string   `json:"version,omitempty"`
+	Preview                   bool     `json:"preview"`
+	Status                    string   `json:"status"`
+	API                       string   `json:"api,omitempty"`
+	Endpoints                 []string `json:"endpoints"`
 	ContextWindow             *int     `json:"context_window,omitempty"`
+	MaxPromptTokens           *int     `json:"max_prompt_tokens,omitempty"`
+	MaxOutputTokens           *int     `json:"max_output_tokens,omitempty"`
 	SupportsVision            bool     `json:"supports_vision"`
+	SupportsTools             bool     `json:"supports_tools"`
+	SupportsParallelToolCalls bool     `json:"supports_parallel_tool_calls"`
+	SupportsStructuredOutputs bool     `json:"supports_structured_outputs"`
+	SupportsFiles             bool     `json:"supports_files"`
 	SupportsReasoningEffort   bool     `json:"supports_reasoning_effort"`
 	SupportedReasoningEfforts []string `json:"supported_reasoning_efforts,omitempty"`
-	DefaultReasoningEffort    string   `json:"default_reasoning_effort,omitempty"`
 }
 
-// ModelListResponse represents the GET /v1/models response.
+// ModelListResponse is the GET /v1/models response, in the shape both the
+// OpenAI ("object", "data") and Anthropic ("data", "has_more", "first_id",
+// "last_id") SDKs parse.
 type ModelListResponse struct {
-	Object string        `json:"object"`
-	Data   []ModelObject `json:"data"`
+	Object  string        `json:"object"`
+	Data    []ModelObject `json:"data"`
+	HasMore bool          `json:"has_more"`
+	FirstID *string       `json:"first_id"`
+	LastID  *string       `json:"last_id"`
 }
 
 // ErrorResponse represents an OpenAI API error.

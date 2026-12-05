@@ -235,7 +235,11 @@ func toMessagesRequest(body map[string]json.RawMessage, maxOutput int) (map[stri
 			if rf.JSONSchema == nil {
 				return nil, invalidRequest("response_format.json_schema is required")
 			}
-			config["format"] = map[string]any{"type": "json_schema", "schema": rf.JSONSchema.Schema}
+			var schema any
+			if err := json.Unmarshal(rf.JSONSchema.Schema, &schema); err != nil {
+				return nil, invalidRequest("response_format.json_schema.schema is not valid JSON")
+			}
+			config["format"] = map[string]any{"type": "json_schema", "schema": closeObjects(schema)}
 		default:
 			return nil, unsupported("response_format " + rf.Type)
 		}
@@ -334,6 +338,7 @@ type messagesEvent struct {
 	Delta *struct {
 		Type        string `json:"type"`
 		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
 		PartialJSON string `json:"partial_json"`
 		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
@@ -399,6 +404,8 @@ func (d *messagesDecoder) decode(data []byte) ([]Chunk, bool, error) {
 		switch ev.Delta.Type {
 		case "text_delta":
 			return []Chunk{{Content: ev.Delta.Text}}, false, nil
+		case "thinking_delta":
+			return []Chunk{{Reasoning: ev.Delta.Thinking}}, false, nil
 		case "input_json_delta":
 			if index, ok := d.tools[ev.Index]; ok && ev.Delta.PartialJSON != "" {
 				d.argsSeen[ev.Index] = true
@@ -445,4 +452,39 @@ func (d *messagesDecoder) decode(data []byte) ([]Chunk, bool, error) {
 		return chunks, true, &Error{Status: http.StatusInternalServerError, Type: "server_error", Message: "Copilot stream failed"}
 	}
 	return nil, false, nil
+}
+
+// closeObjects sets "additionalProperties": false on every object schema that
+// leaves it open, which the Messages API requires for structured output. It
+// walks only schema keywords, so property names and enum values are left
+// alone.
+func closeObjects(schema any) any {
+	m, ok := schema.(map[string]any)
+	if !ok {
+		return schema
+	}
+	_, hasProps := m["properties"]
+	if _, set := m["additionalProperties"]; !set && (m["type"] == "object" || hasProps) {
+		m["additionalProperties"] = false
+	}
+	for _, key := range []string{"properties", "patternProperties", "$defs", "definitions"} {
+		if sub, ok := m[key].(map[string]any); ok {
+			for name, s := range sub {
+				sub[name] = closeObjects(s)
+			}
+		}
+	}
+	for _, key := range []string{"items", "additionalProperties", "not", "if", "then", "else", "contains"} {
+		if s, ok := m[key]; ok {
+			m[key] = closeObjects(s)
+		}
+	}
+	for _, key := range []string{"anyOf", "allOf", "oneOf", "prefixItems", "items"} {
+		if list, ok := m[key].([]any); ok {
+			for i, s := range list {
+				list[i] = closeObjects(s)
+			}
+		}
+	}
+	return m
 }

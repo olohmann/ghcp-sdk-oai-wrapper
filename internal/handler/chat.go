@@ -275,10 +275,13 @@ func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClie
 // deltaOf converts a chunk's content and tool-call fragments; nil when it
 // carries none.
 func deltaOf(c copilot.Chunk) *oai.DeltaMessage {
-	if c.Content == "" && c.Refusal == "" && len(c.ToolCalls) == 0 {
+	if c.Content == "" && c.Refusal == "" && c.Reasoning == "" && len(c.ToolCalls) == 0 {
 		return nil
 	}
 	d := &oai.DeltaMessage{}
+	if c.Reasoning != "" {
+		d.ReasoningContent = &c.Reasoning
+	}
 	if c.Content != "" {
 		d.Content = &c.Content
 	}
@@ -298,7 +301,7 @@ func deltaOf(c copilot.Chunk) *oai.DeltaMessage {
 // observeChunk records first-token timing. It never records content or
 // arguments.
 func observeChunk(t *observe.Tracker, c copilot.Chunk) {
-	if c.Content != "" || c.Refusal != "" || len(c.ToolCalls) > 0 {
+	if c.Content != "" || c.Refusal != "" || c.Reasoning != "" || len(c.ToolCalls) > 0 {
 		t.FirstToken()
 	}
 }
@@ -332,16 +335,18 @@ func (n toolNames) record(t *observe.Tracker) {
 
 // accumulator assembles streamed chunks into one response.
 type accumulator struct {
-	content []byte
-	refusal []byte
-	calls   []oai.ToolCall
-	finish  string
-	usage   *copilot.Usage
+	content   []byte
+	refusal   []byte
+	reasoning []byte
+	calls     []oai.ToolCall
+	finish    string
+	usage     *copilot.Usage
 }
 
 func (a *accumulator) add(c copilot.Chunk) {
 	a.content = append(a.content, c.Content...)
 	a.refusal = append(a.refusal, c.Refusal...)
+	a.reasoning = append(a.reasoning, c.Reasoning...)
 	for _, tc := range c.ToolCalls {
 		if tc.Index < 0 || tc.Index >= maxToolCalls {
 			continue
@@ -374,6 +379,10 @@ func (a *accumulator) response(model string) oai.ChatCompletionResponse {
 	if len(a.refusal) > 0 {
 		refusal := string(a.refusal)
 		msg.Refusal = &refusal
+	}
+	if len(a.reasoning) > 0 {
+		reasoning := string(a.reasoning)
+		msg.ReasoningContent = &reasoning
 	}
 	return oai.ChatCompletionResponse{
 		ID: oai.NewCompletionID(), Object: "chat.completion", Created: oai.NowUnix(), Model: model,

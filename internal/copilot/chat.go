@@ -59,8 +59,11 @@ type ToolCallDelta struct {
 
 // Chunk is one normalized streaming update of a chat completion.
 type Chunk struct {
-	Content      string
-	Refusal      string
+	Content string
+	Refusal string
+	// Reasoning is the model's reasoning text (or summary), when Copilot
+	// provides it.
+	Reasoning    string
 	ToolCalls    []ToolCallDelta
 	FinishReason string
 	Usage        *Usage
@@ -145,10 +148,14 @@ func (c *Client) ChatCompletion(ctx context.Context, body map[string]json.RawMes
 	if err != nil {
 		c.logger.Warn("model catalog unavailable; using /chat/completions", "model", model, "error", err)
 	}
+	schema := wantsSchema(body)
+	if listed && schema && !m.StructuredOutputs {
+		return nil, invalidRequest("model %q does not support structured outputs (response_format json_schema)", model)
+	}
 	// Unlisted models are forwarded as-is so Copilot reports the error.
-	switch route := routeFor(m, listed, hasFileParts(body)); route {
+	switch route := routeFor(m, listed, hasFileParts(body), schema); route {
 	case "/responses":
-		req, err := toResponsesRequest(body)
+		req, err := toResponsesRequest(body, len(m.ReasoningEfforts) > 0)
 		if err != nil {
 			return nil, err
 		}
@@ -197,16 +204,17 @@ func initiatorOf(body map[string]json.RawMessage) string {
 
 // routeFor picks the upstream endpoint for a model: native
 // /chat/completions when possible, /responses for models that only speak it,
-// and the Messages API for file attachments, which /chat/completions does not
-// accept. It returns "" when no endpoint fits.
-func routeFor(m Model, listed, files bool) string {
+// and /responses or the Messages API for file attachments, which
+// /chat/completions does not accept, and for JSON schemas, which
+// /chat/completions silently ignores. It returns "" when no endpoint fits.
+func routeFor(m Model, listed, files, schema bool) string {
 	if !listed {
 		return "/chat/completions"
 	}
 	switch {
-	case files && m.Supports("/responses"):
+	case (files || schema) && m.Supports("/responses"):
 		return "/responses"
-	case files && m.Supports("/v1/messages"):
+	case (files || schema) && m.Supports("/v1/messages"):
 		return "/v1/messages"
 	case files:
 		return ""
@@ -216,6 +224,14 @@ func routeFor(m Model, listed, files bool) string {
 		return "/responses"
 	}
 	return ""
+}
+
+// wantsSchema reports whether a request asks for JSON-schema output.
+func wantsSchema(body map[string]json.RawMessage) bool {
+	var rf struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(body["response_format"], &rf) == nil && rf.Type == "json_schema"
 }
 
 func (c *Client) startStream(ctx context.Context, path string, req any, initiator string, decode func([]byte) ([]Chunk, bool, error)) (*Stream, error) {
@@ -241,6 +257,7 @@ type chatChunk struct {
 		Delta struct {
 			Content   *string `json:"content"`
 			Refusal   *string `json:"refusal"`
+			Reasoning *string `json:"reasoning_text"`
 			ToolCalls []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
@@ -288,6 +305,9 @@ func decodeChatChunk(data []byte) ([]Chunk, bool, error) {
 		if choice.Delta.Refusal != nil {
 			out.Refusal += *choice.Delta.Refusal
 		}
+		if choice.Delta.Reasoning != nil {
+			out.Reasoning += *choice.Delta.Reasoning
+		}
 		for _, tc := range choice.Delta.ToolCalls {
 			out.ToolCalls = append(out.ToolCalls, ToolCallDelta{
 				Index: tc.Index, ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments,
@@ -307,7 +327,7 @@ func decodeChatChunk(data []byte) ([]Chunk, bool, error) {
 		}
 		raw.CopilotUsage.apply(out.Usage)
 	}
-	if out.Content == "" && out.Refusal == "" && len(out.ToolCalls) == 0 && out.FinishReason == "" && out.Usage == nil {
+	if out.Content == "" && out.Refusal == "" && out.Reasoning == "" && len(out.ToolCalls) == 0 && out.FinishReason == "" && out.Usage == nil {
 		return nil, false, nil
 	}
 	return []Chunk{out}, false, nil

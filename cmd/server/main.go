@@ -13,16 +13,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/admin"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/config"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
-	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/handler"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/metrics"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/middleware"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/observe"
-	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/ollama"
 )
 
 // version is set at build time via ldflags:
@@ -40,7 +36,7 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "--healthcheck" {
 		cfg := config.Load()
-		if !probeHealth(healthURL(cfg.Host, cfg.Port, cfg.Mode), 3*time.Second) {
+		if !probeHealth(healthURL(cfg.Host, cfg.Port), 3*time.Second) {
 			os.Exit(1)
 		}
 		os.Exit(0)
@@ -50,7 +46,7 @@ func main() {
 	var flagHost, flagPort, flagMode, flagDefaultModel string
 	flag.StringVar(&flagHost, "host", "", "HTTP listen host; empty binds all interfaces (overrides HOST env var)")
 	flag.StringVar(&flagPort, "port", "", "HTTP listen port (overrides PORT env var)")
-	flag.StringVar(&flagMode, "mode", "", "API mode: openai or ollama (overrides MODE env var)")
+	flag.StringVar(&flagMode, "mode", "", "Deprecated and ignored: all APIs are always served")
 	flag.StringVar(&flagDefaultModel, "default-model", "", "Model used when a request omits one (overrides DEFAULT_MODEL env var)")
 	flag.Parse()
 
@@ -68,6 +64,9 @@ func main() {
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	logger.Info("ghcp-sdk-oai-wrapper", "version", version)
+	if cfg.Mode != "" {
+		logger.Warn("MODE/--mode is deprecated and ignored: the OpenAI and Ollama APIs are both served", "mode", cfg.Mode)
+	}
 	startedAt := time.Now()
 
 	adminEnabled := cfg.AdminAddr != "" || cfg.AdminToken != ""
@@ -102,37 +101,13 @@ func main() {
 	}
 	defer client.Stop()
 
-	// Build router with mode-based route registration
-	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
-
-	var authExempt []string
-	ollamaOpts := ollama.HandlerOptions{CompletionTimeout: cfg.CompletionTimeout}
-	switch cfg.Mode {
-	case "ollama":
-		mux.HandleFunc("/", ollama.Root(version))
-		mux.HandleFunc("/api/chat", ollama.Chat(client, logger, ollamaOpts))
-		mux.HandleFunc("/api/generate", ollama.Generate(client, logger, ollamaOpts))
-		mux.HandleFunc("/api/tags", ollama.Tags(client, logger))
-		mux.HandleFunc("/api/show", ollama.Show(client, logger))
-		mux.HandleFunc("/api/version", ollama.Version(version))
-		authExempt = []string{"/", "/api/version", "/metrics"}
-	default: // "openai"
-		mux.HandleFunc("/healthz", handler.Health())
-		mux.HandleFunc("/v1/chat/completions", handler.ChatCompletions(client, logger, handler.Options{CompletionTimeout: cfg.CompletionTimeout, SSEKeepAlive: cfg.SSEKeepAlive}))
-		mux.HandleFunc("/v1/models", handler.Models(client, logger))
-		authExempt = []string{"/healthz", "/metrics"}
-	}
+	mux := routes(client, cfg, logger)
 
 	// Apply middleware: metrics first (all requests), then activity tracking
-	// (so rejected requests are visible too), then auth (skips exempt paths).
+	// (so rejected requests are visible too), then auth (skips public paths).
 	recorder := observe.NewRecorder(0)
-	trackRequests := observe.Middleware(recorder, map[string]string{
-		"/v1/chat/completions": "openai",
-		"/api/chat":            "ollama",
-		"/api/generate":        "ollama",
-	})
-	authMiddleware := middleware.Auth(cfg.APIKey, authExempt...)
+	trackRequests := observe.Middleware(recorder, trackedPaths)
+	authMiddleware := middleware.Auth(cfg.APIKey, publicPaths...)
 	srv := &http.Server{
 		Handler:     metrics.Middleware(trackRequests(authMiddleware(mux))),
 		ReadTimeout: 30 * time.Second,
@@ -144,7 +119,7 @@ func main() {
 
 	// Start server
 	go func() {
-		logger.Info("server starting", "addr", listener.Addr().String(), "mode", cfg.Mode, "auth_enabled", cfg.APIKey != "")
+		logger.Info("server starting", "addr", listener.Addr().String(), "auth_enabled", cfg.APIKey != "")
 		if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
 			logger.Error("server error", "error", err)
 			os.Exit(1)
@@ -158,7 +133,7 @@ func main() {
 		client.StartHealthMonitor(healthCtx, time.Minute)
 		adminSrv = &http.Server{
 			Handler: admin.Handler(cfg.AdminToken, admin.Deps{
-				Version: version, Mode: cfg.Mode, ListenAddr: listener.Addr().String(), StartedAt: startedAt,
+				Version: version, Mode: "all", ListenAddr: listener.Addr().String(), StartedAt: startedAt,
 				Recorder: recorder, Health: client.Health, Logger: logger,
 			}),
 			ReadHeaderTimeout: 10 * time.Second,

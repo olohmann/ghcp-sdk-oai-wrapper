@@ -1,14 +1,21 @@
 package ollama
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // ChatRequest is the Ollama POST /api/chat request body.
 type ChatRequest struct {
-	Model    string    `json:"model"`
-	Messages []Message `json:"messages"`
-	Stream   *bool     `json:"stream,omitempty"`
-	Options  *Options  `json:"options,omitempty"`
-	Format   string    `json:"format,omitempty"`
+	Model    string          `json:"model"`
+	Messages []Message       `json:"messages"`
+	Tools    json.RawMessage `json:"tools,omitempty"`
+	Stream   *bool           `json:"stream,omitempty"`
+	Options  *Options        `json:"options,omitempty"`
+	// Format is "json" or a JSON schema object.
+	Format json.RawMessage `json:"format,omitempty"`
+	// Think is true, false or a level such as "high".
+	Think json.RawMessage `json:"think,omitempty"`
 }
 
 // IsStreaming returns true if streaming is requested (default: true).
@@ -27,7 +34,12 @@ type GenerateRequest struct {
 	Images  []string `json:"images,omitempty"`
 	Stream  *bool    `json:"stream,omitempty"`
 	Options *Options `json:"options,omitempty"`
-	Format  string   `json:"format,omitempty"`
+	// Format is "json" or a JSON schema object.
+	Format json.RawMessage `json:"format,omitempty"`
+	// Think is true, false or a level such as "high".
+	Think  json.RawMessage `json:"think,omitempty"`
+	Raw    bool            `json:"raw,omitempty"`
+	Suffix string          `json:"suffix,omitempty"`
 }
 
 // IsStreaming returns true if streaming is requested (default: true).
@@ -42,8 +54,30 @@ func (r *GenerateRequest) IsStreaming() bool {
 type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+	// Thinking is the model's reasoning, returned when think is enabled.
+	Thinking string `json:"thinking,omitempty"`
 	// Images are base64-encoded images attached to the message.
 	Images []string `json:"images,omitempty"`
+	// ToolCalls are the tools an assistant message calls.
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	// ToolName names the tool whose result a tool message carries.
+	ToolName string `json:"tool_name,omitempty"`
+	// ToolCallID links a tool message to its call, when the client sends it.
+	ToolCallID string `json:"tool_call_id,omitempty"`
+}
+
+// ToolCall is a tool invocation in Ollama's format: arguments are a JSON
+// object, not a string.
+type ToolCall struct {
+	ID       string           `json:"id,omitempty"`
+	Function ToolCallFunction `json:"function"`
+}
+
+// ToolCallFunction is the called function.
+type ToolCallFunction struct {
+	Index     int            `json:"index"`
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments"`
 }
 
 // Options holds model parameters.
@@ -89,6 +123,7 @@ type GenerateResponse struct {
 	Model              string `json:"model"`
 	CreatedAt          string `json:"created_at"`
 	Response           string `json:"response"`
+	Thinking           string `json:"thinking,omitempty"`
 	Done               bool   `json:"done"`
 	DoneReason         string `json:"done_reason,omitempty"`
 	TotalDuration      int64  `json:"total_duration,omitempty"`
@@ -104,6 +139,7 @@ type GenerateStreamChunk struct {
 	Model           string `json:"model"`
 	CreatedAt       string `json:"created_at"`
 	Response        string `json:"response"`
+	Thinking        string `json:"thinking,omitempty"`
 	Done            bool   `json:"done"`
 	DoneReason      string `json:"done_reason,omitempty"`
 	TotalDuration   int64  `json:"total_duration,omitempty"`
@@ -128,23 +164,33 @@ type ModelInfo struct {
 
 // ModelDetails contains model metadata.
 type ModelDetails struct {
-	Format            string `json:"format"`
-	Family            string `json:"family"`
-	ParameterSize     string `json:"parameter_size"`
-	QuantizationLevel string `json:"quantization_level"`
+	Format            string   `json:"format"`
+	Family            string   `json:"family"`
+	Families          []string `json:"families"`
+	ParameterSize     string   `json:"parameter_size"`
+	QuantizationLevel string   `json:"quantization_level"`
 }
 
-// ShowRequest is the POST /api/show request body.
+// ShowRequest is the POST /api/show request body; Name is the legacy field.
 type ShowRequest struct {
 	Model string `json:"model"`
+	Name  string `json:"name"`
 }
 
 // ShowResponse is the POST /api/show response.
 type ShowResponse struct {
-	Modelfile  string       `json:"modelfile"`
-	Parameters string       `json:"parameters"`
-	Template   string       `json:"template"`
-	Details    ModelDetails `json:"details"`
+	Modelfile    string         `json:"modelfile"`
+	Parameters   string         `json:"parameters"`
+	Template     string         `json:"template"`
+	Details      ModelDetails   `json:"details"`
+	ModelInfo    map[string]any `json:"model_info"`
+	Capabilities []string       `json:"capabilities"`
+	ModifiedAt   string         `json:"modified_at"`
+}
+
+// PsResponse is the GET /api/ps response.
+type PsResponse struct {
+	Models []any `json:"models"`
 }
 
 // VersionResponse is the GET /api/version response.

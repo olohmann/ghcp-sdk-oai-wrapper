@@ -7,7 +7,8 @@ import (
 	"strings"
 )
 
-// Auth returns middleware that validates Bearer token authentication.
+// Auth returns middleware that validates the API key, sent as a Bearer token
+// or, as Anthropic clients do, in the x-api-key header.
 // If apiKey is empty, authentication is disabled and all requests pass through.
 // Paths listed in exemptPaths are always allowed without authentication.
 func Auth(apiKey string, exemptPaths ...string) func(http.Handler) http.Handler {
@@ -29,13 +30,15 @@ func Auth(apiKey string, exemptPaths ...string) func(http.Handler) http.Handler 
 			}
 
 			auth := r.Header.Get("Authorization")
-			if auth == "" {
+			token, bearer := strings.CutPrefix(auth, "Bearer ")
+			if !bearer {
+				token = r.Header.Get("X-Api-Key")
+			}
+			if auth == "" && token == "" {
 				writeAuthError(w, http.StatusUnauthorized, "missing Authorization header")
 				return
 			}
-
-			token := strings.TrimPrefix(auth, "Bearer ")
-			if token == auth || subtle.ConstantTimeCompare([]byte(token), []byte(apiKey)) != 1 {
+			if token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(apiKey)) != 1 {
 				writeAuthError(w, http.StatusUnauthorized, "invalid API key")
 				return
 			}

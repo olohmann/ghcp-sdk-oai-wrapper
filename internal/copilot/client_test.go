@@ -100,7 +100,7 @@ func TestChatCompletion_ResponsesRoute(t *testing.T) {
 	req := srv.LastRequest(t)
 	got, _ := json.Marshal(req.Body)
 	for _, want := range []string{
-		`"reasoning":{"effort":"low"}`, `"max_output_tokens":99`, `"store":false`,
+		`"reasoning":{"effort":"low"}`, `"max_output_tokens":99`, `"store":false`, // no summary: catalog lists no levels
 		`{"content":[{"text":"Be brief.","type":"input_text"}],"role":"system","type":"message"}`,
 		`{"detail":"auto","image_url":"data:image/png;base64,AAAA","type":"input_image"}`,
 		`{"arguments":"{}","call_id":"call_1","name":"lookup","type":"function_call"}`,
@@ -152,7 +152,7 @@ func TestChatCompletion_FilesUseMessagesAPI(t *testing.T) {
 	req := srv.LastRequest(t)
 	got, _ := json.Marshal(req.Body)
 	for _, want := range []string{
-		`"system":"Be brief."`, `"output_config":{"effort":"high"}`, `"stop_sequences":["END"]`, `"max_tokens":16000`,
+		`"system":"Be brief."`, `"output_config":{"effort":"high"}`, `"stop_sequences":["END"]`, `"max_tokens":100`,
 		`{"source":{"data":"JVBERg==","media_type":"application/pdf","type":"base64"},"title":"a.pdf","type":"document"}`,
 		`{"text":"\u003cfile name=\"b.txt\"\u003e\nhello\n\u003c/file\u003e","type":"text"}`,
 		`"tools":[{"input_schema":{"type":"object"},"name":"lookup","strict":true}]`,
@@ -442,5 +442,82 @@ func TestChatCompletion_MessagesInterruptedKeepsUsageAndCost(t *testing.T) {
 				t.Fatalf("later usage or cost overwritten: %+v", last)
 			}
 		})
+	}
+}
+
+func TestCatalog_StatusAndChanges(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{
+		copilottest.ChatModel("a"),
+		{ID: "hidden", Endpoints: []string{"/responses"}, Hidden: true},
+		{ID: "off", Endpoints: []string{"/chat/completions"}, Disabled: true},
+	}, nil)
+	c := srv.Client(t)
+	ctx := context.Background()
+	visible, _ := c.ListModels(ctx)
+	all, _ := c.ListAllModels(ctx)
+	if len(visible) != 1 || visible[0].ID != "a" || len(all) != 3 || len(c.ModelChanges()) != 0 {
+		t.Fatalf("visible %v, all %v, changes %v", visible, all, c.ModelChanges())
+	}
+	status := map[string]copilot.ModelStatus{}
+	for _, m := range all {
+		status[m.ID] = m.Status
+		if m.FirstSeen.IsZero() {
+			t.Errorf("%s has no first-seen time", m.ID)
+		}
+	}
+	if status["hidden"] != copilot.StatusHidden || status["off"] != copilot.StatusDisabled || all[1].API() != "responses" {
+		t.Fatalf("status = %v", status)
+	}
+
+	// A hidden model is still routed by its catalog entry.
+	if _, listed, _ := c.LookupModel(ctx, "hidden"); !listed {
+		t.Fatal("hidden model not found for routing")
+	}
+
+	srv.SetModels([]copilottest.Model{copilottest.ChatModel("a"), copilottest.ChatModel("new"), {ID: "off", Endpoints: []string{"/chat/completions"}}})
+	if err := c.RefreshModels(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, ch := range c.ModelChanges() {
+		got[ch.Model] = ch.Change
+	}
+	want := map[string]string{"new": "added", "hidden": "removed", "off": "status"}
+	if len(got) != 3 || got["new"] != want["new"] || got["hidden"] != want["hidden"] || got["off"] != want["off"] {
+		t.Fatalf("changes = %v", got)
+	}
+}
+
+func TestChatCompletion_JSONSchemaUsesEnforcingAPI(t *testing.T) {
+	const format = `"response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"object",
+		"properties":{"a":{"type":"object","properties":{"properties":{"type":"string"}}},"b":{"type":"array","items":{"type":"object"}}},
+		"$defs":{"d":{"anyOf":[{"type":"object","additionalProperties":true},{"type":"string"}]}}}}}`
+	cases := []struct {
+		model copilottest.Model
+		path  string
+		want  string
+	}{
+		{copilottest.Model{ID: "claude", Endpoints: []string{"/chat/completions", "/v1/messages"}}, "/v1/messages",
+			`"output_config":{"format":{"schema":{"$defs":{"d":{"anyOf":[{"additionalProperties":true,"type":"object"},{"type":"string"}]}},"additionalProperties":false,` +
+				`"properties":{"a":{"additionalProperties":false,"properties":{"properties":{"type":"string"}},"type":"object"},"b":{"items":{"additionalProperties":false,"type":"object"},"type":"array"}},"type":"object"},"type":"json_schema"}}`},
+		{copilottest.Model{ID: "mai", Endpoints: []string{"/chat/completions", "/responses"}}, "/responses", `"strict":false`},
+		{copilottest.ChatModel("chat"), "/chat/completions", `"response_format":{"json_schema"`},
+	}
+	for _, tc := range cases {
+		srv := copilottest.NewServer(t, []copilottest.Model{tc.model}, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTeapot)
+		})
+		_, _ = srv.Client(t).ChatCompletion(context.Background(), body(t, `{"model":"`+tc.model.ID+`",`+format+`,"messages":[{"role":"user","content":"hi"}]}`))
+		req := srv.LastRequest(t)
+		got, _ := json.Marshal(req.Body)
+		if req.Path != tc.path || !strings.Contains(string(got), tc.want) {
+			t.Fatalf("%s: %s request lacks %s:\n%s", tc.model.ID, req.Path, tc.want, got)
+		}
+	}
+
+	srv := copilottest.NewServer(t, []copilottest.Model{{ID: "gem", Endpoints: []string{"/chat/completions"}, NoSchema: true}}, nil)
+	_, err := srv.Client(t).ChatCompletion(context.Background(), body(t, `{"model":"gem",`+format+`,"messages":[{"role":"user","content":"hi"}]}`))
+	if e, ok := copilot.AsError(err); !ok || e.Status != http.StatusBadRequest || !strings.Contains(e.Message, "structured outputs") {
+		t.Fatalf("err = %v", err)
 	}
 }
