@@ -45,20 +45,24 @@ func modelKey(id string) string {
 }
 
 // ResolveModelID finds the catalog model for id, also when a client spells
-// it the Anthropic way. listed is false when the catalog has no match.
+// it the Anthropic way. Like lookupModel, it refreshes a stale catalog only
+// when neither spelling matches. listed is false when nothing matches.
 func (c *Client) ResolveModelID(ctx context.Context, id string) (m Model, listed bool, err error) {
-	m, listed, err = c.lookupModel(ctx, id)
-	if listed || err != nil {
-		return m, listed, err
-	}
-	all, err := c.models(ctx, false)
-	if err != nil {
-		return Model{}, false, err
-	}
 	key := modelKey(id)
-	for _, m := range all {
-		if modelKey(m.ID) == key {
-			return m, true, nil
+	for _, refresh := range []bool{false, true} {
+		models, err := c.models(ctx, refresh)
+		if err != nil {
+			return Model{}, false, err
+		}
+		for _, m := range models {
+			if m.ID == id {
+				return m, true, nil
+			}
+		}
+		for _, m := range models {
+			if modelKey(m.ID) == key {
+				return m, true, nil
+			}
 		}
 	}
 	return Model{}, false, nil

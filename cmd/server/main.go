@@ -111,9 +111,10 @@ func main() {
 	srv := &http.Server{
 		Handler:     metrics.Middleware(trackRequests(authMiddleware(mux))),
 		ReadTimeout: 30 * time.Second,
-		// Streams stay open for the whole completion budget; the margin
-		// leaves room to deliver a timeout error before the connection closes.
-		WriteTimeout: cfg.CompletionTimeout + time.Minute,
+		// Streams stay open for the whole completion budget (the agent APIs
+		// have the longer one); the margin leaves room to deliver a timeout
+		// error before the connection closes.
+		WriteTimeout: max(cfg.CompletionTimeout, cfg.AgentCompletionTimeout) + time.Minute,
 		IdleTimeout:  120 * time.Second,
 	}
 

@@ -198,3 +198,16 @@ func TestRelay_EndsAtTerminalEvent(t *testing.T) {
 		t.Fatalf("%d %s record %+v", w.Code, w.Body.String(), record)
 	}
 }
+
+func TestResolveModelID_AnthropicSpellings(t *testing.T) {
+	client := copilottest.NewServer(t, models, nil).Client(t)
+	for _, id := range []string{"claude-x-5.5", "claude-x-5-5", "claude-x-5-5-20261201", "claude-x-5-5[1m]", "CLAUDE-X-5-5"} {
+		m, listed, err := client.ResolveModelID(t.Context(), id)
+		if err != nil || !listed || m.ID != "claude-x-5.5" {
+			t.Fatalf("%s: %v %v %v", id, m.ID, listed, err)
+		}
+	}
+	if _, listed, _ := client.ResolveModelID(t.Context(), "claude-y-5-5"); listed {
+		t.Fatal("unknown model matched")
+	}
+}
