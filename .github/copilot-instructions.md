@@ -34,6 +34,7 @@ This is an HTTP server that serves the OpenAI and Ollama chat APIs on one port a
 **Request flow:** HTTP request → auth middleware → handler → `copilot.Client.ChatCompletion` (one streaming upstream request; OpenAI Chat Completions body) → handler relays chunks, or assembles them for buffered responses → API-specific response.
 
 - **OpenAI**: `/v1/chat/completions`, `/v1/models`, `/v1/models/{id}`. Streaming via SSE.
+- **Agents** (`internal/native`): `/v1/responses` (Codex) and `/v1/messages`, `/v1/messages/count_tokens` (Claude Code), relayed byte for byte to the same Copilot API (`copilot.Client.Forward`); the server only resolves the model, checks its family, sets `X-Initiator`, and taps the stream for metering (`copilot.Tap`).
 - **Ollama**: `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/`. Streaming via NDJSON.
 - **Server**: `/healthz`, `/metrics`, `/models` (HTML), `/openapi.json`. Routes live in `cmd/server/routes.go`; a test requires every route to be in `internal/discovery/openapi.json` and the spec's `security: []` to match `publicPaths`, so update the spec with any route change.
 
@@ -47,6 +48,7 @@ The server is stateless: clients send the full conversation, including tool call
 - `internal/ollama` — **Self-contained** Ollama-compatible module: types, NDJSON streaming writer, and all handlers. Has zero imports from `internal/oai` or `internal/handler`.
 - `internal/middleware` — Bearer token auth with configurable exempt paths. API-format-agnostic (no dependency on `oai` or `ollama`).
 - `internal/config` — Configuration via environment variables, with CLI flag overrides via `ApplyFlags()`.
+- `internal/native` — Responses and Messages relays for coding agents; Anthropic error shapes on `/v1/messages`; `AGENT_COMPLETION_TIMEOUT`. Must not import `oai`, `handler` or `ollama`.
 - `internal/discovery` — public `/models` page (embedded `html/template`) and the hand-written OpenAPI 3.1 spec (`openapi.json`).
 - `internal/metrics` — Prometheus HTTP and Copilot metrics. Normalizes paths for both OpenAI and Ollama endpoints.
 - `internal/observe` — API-agnostic, in-memory activity recorder (metadata only — never prompts, responses or tool arguments), per-request `Tracker` in the request context, and non-blocking event bus. Used by both `handler` and `ollama`.
@@ -63,5 +65,5 @@ The server is stateless: clients send the full conversation, including tool call
 - **Package isolation**: `internal/ollama` must not import `internal/oai` or `internal/handler` and vice versa. Shared logic lives in `internal/copilot` (e.g., `ChatCompletion`).
 - **E2E tests are build-tag gated** with `//go:build e2e`. They spin up the real server binary and call live Copilot.
 - **Unit tests** use stdlib `testing` + `httptest` only. No test frameworks.
-- **Configuration** is environment-variable-based (HOST, PORT, API_KEY, GITHUB_TOKEN, GH_PATH, LOG_LEVEL, DEFAULT_MODEL, COMPLETION_TIMEOUT, SSE_KEEPALIVE_INTERVAL, ADMIN_ADDR, ADMIN_TOKEN). CLI flags (`--host`, `--port`, `--default-model`) override env vars.
+- **Configuration** is environment-variable-based (HOST, PORT, API_KEY, GITHUB_TOKEN, GH_PATH, LOG_LEVEL, DEFAULT_MODEL, COMPLETION_TIMEOUT, AGENT_COMPLETION_TIMEOUT, SSE_KEEPALIVE_INTERVAL, ADMIN_ADDR, ADMIN_TOKEN). CLI flags (`--host`, `--port`, `--default-model`) override env vars.
 - **Commit identity**: commit with the locally configured git identity. Never set or override `user.name`/`user.email` (no `git config user.*`, `git -c user.email=…`, `--author`, or `GIT_AUTHOR_*`/`GIT_COMMITTER_*`). Never invent emails like `<login>@users.noreply.github.com` or `@example.com` — GitHub attributes legacy noreply addresses to whoever owns that login. CI rejects such commits.

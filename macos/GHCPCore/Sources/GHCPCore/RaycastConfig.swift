@@ -365,8 +365,8 @@ public struct RaycastConfigFile: Sendable {
 
         public var errorDescription: String? {
             switch self {
-            case .changedOnDisk: "providers.yaml changed since the preview was shown. Review the changes again."
-            case .verificationFailed: "The written providers.yaml did not match the expected content."
+            case .changedOnDisk: "The file changed since the preview was shown. Review the changes again."
+            case .verificationFailed: "The written file did not match the expected content."
             }
         }
     }
@@ -410,6 +410,20 @@ public struct RaycastConfigFile: Sendable {
             throw err
         }
         guard try read() == newText else { throw WriteError.verificationFailed }
+        return backup
+    }
+
+    /// Deletes the file if it still contains `expected`, keeping a backup.
+    /// Returns the backup URL (nil when there was no file).
+    @discardableResult
+    public func delete(expecting expected: String, now: Date = Date()) throws -> URL? {
+        let fm = FileManager.default
+        guard try read() == expected else { throw WriteError.changedOnDisk }
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        let stamp = ISO8601DateFormatter().string(from: now).replacingOccurrences(of: ":", with: "")
+        let backup = url.deletingLastPathComponent().appending(path: "\(url.lastPathComponent).backup.ghcp.\(stamp)")
+        try? fm.removeItem(at: backup)
+        try fm.moveItem(at: url, to: backup)
         return backup
     }
 }

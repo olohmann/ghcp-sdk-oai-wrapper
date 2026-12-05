@@ -21,7 +21,7 @@ xcodebuild -project GHCP.xcodeproj -scheme GHCP -configuration Debug -derivedDat
 
 expected=(popover icon)
 for pane in requests models health; do expected+=("activity-$pane"); done
-expected+=(settings-integrations)
+expected+=(models settings-integrations settings-agents)
 missing=0
 files=()
 for name in "${expected[@]}"; do

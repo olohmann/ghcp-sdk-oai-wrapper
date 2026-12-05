@@ -21,6 +21,12 @@ final class AppSettings {
     /// Off by default: the app never touches Raycast's configuration unless
     /// the user opts in.
     var raycastEnabled: Bool { didSet { defaults.set(raycastEnabled, forKey: "raycastEnabled") } }
+    /// Off by default, like Raycast: Claude Code's and Codex's configuration
+    /// files are never read or written unless the user opts in.
+    var claudeCodeEnabled: Bool { didSet { defaults.set(claudeCodeEnabled, forKey: "claudeCodeEnabled") } }
+    var codexEnabled: Bool { didSet { defaults.set(codexEnabled, forKey: "codexEnabled") } }
+    /// The model of the Codex profile; empty picks one from the catalog.
+    var codexModel: String { didSet { defaults.set(codexModel, forKey: "codexModel") } }
     var apiKey: String {
         didSet { Keychain.set(apiKey.isEmpty ? nil : apiKey, account: "client-api-key") }
     }
@@ -45,6 +51,7 @@ final class AppSettings {
         defaults.register(defaults: [
             "port": 8080, "defaultModel": "", "logLevel": "info",
             "notificationsEnabled": false, "raycastEnabled": false,
+            "claudeCodeEnabled": false, "codexEnabled": false, "codexModel": "",
         ])
         let storedPort = defaults.integer(forKey: "port")
         port = (1...65535).contains(storedPort) ? storedPort : 8080
@@ -52,6 +59,9 @@ final class AppSettings {
         logLevel = defaults.string(forKey: "logLevel") ?? "info"
         notificationsEnabled = defaults.bool(forKey: "notificationsEnabled")
         raycastEnabled = defaults.bool(forKey: "raycastEnabled")
+        claudeCodeEnabled = defaults.bool(forKey: "claudeCodeEnabled")
+        codexEnabled = defaults.bool(forKey: "codexEnabled")
+        codexModel = defaults.string(forKey: "codexModel") ?? ""
         apiKey = Keychain.get(account: "client-api-key") ?? ""
     }
 
@@ -64,6 +74,9 @@ final class AppSettings {
         logLevel = "info"
         notificationsEnabled = true
         raycastEnabled = true
+        claudeCodeEnabled = true
+        codexEnabled = true
+        codexModel = ""
         apiKey = ""
     }
 

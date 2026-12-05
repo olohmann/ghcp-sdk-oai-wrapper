@@ -53,7 +53,8 @@ enum ScreenshotRenderer {
                 mw.title = "Copilot Models"
                 try write(captureWindow(mw, appearance, chrome: Chrome(toolbarSymbols: ["arrow.clockwise"])),
                           dir.appending(path: "models-\(suffix).png"))
-                try write(settings(model, appearance), dir.appending(path: "settings-integrations-\(suffix).png"))
+                try write(settings(model, appearance, tab: 2), dir.appending(path: "settings-integrations-\(suffix).png"))
+                try write(settings(model, appearance, tab: 3), dir.appending(path: "settings-agents-\(suffix).png"))
             }
             try write(icon(), dir.appending(path: "icon.png"))
         } catch {
@@ -89,8 +90,8 @@ enum ScreenshotRenderer {
     }
 
     /// The Settings window: a toolbar-style tab controller like SwiftUI's
-    /// `Settings` scene, showing the Integrations tab.
-    private static func settings(_ model: AppModel, _ appearance: NSAppearance.Name) -> NSBitmapImageRep {
+    /// `Settings` scene, showing the tab at index `tab`.
+    private static func settings(_ model: AppModel, _ appearance: NSAppearance.Name, tab: Int) -> NSBitmapImageRep {
         let size = NSSize(width: 560, height: 460)
         let tabs = NSTabViewController()
         tabs.tabStyle = .toolbar
@@ -98,6 +99,7 @@ enum ScreenshotRenderer {
             ("General", "gearshape", AnyView(Color.clear)),
             ("Security", "lock", AnyView(Color.clear)),
             ("Integrations", "puzzlepiece.extension", AnyView(IntegrationSettings().environment(model))),
+            ("Agents", "terminal", AnyView(AgentSettings().environment(model))),
         ]
         for (label, symbol, view) in pages {
             let page = view.frame(width: size.width, height: size.height).defaultAppStorage(defaults)
@@ -106,12 +108,12 @@ enum ScreenshotRenderer {
             item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
             tabs.addTabViewItem(item)
         }
-        tabs.selectedTabViewItemIndex = pages.count - 1
+        tabs.selectedTabViewItemIndex = tab
         let w = makeWindow(size: size, style: [.titled, .closable, .miniaturizable], appearance: appearance) { w in
             w.contentViewController = tabs
             w.toolbarStyle = .preference
         }
-        w.title = "Integrations"
+        w.title = pages[tab].0
         return captureWindow(w, appearance, chrome: Chrome())
     }
 

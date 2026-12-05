@@ -9,6 +9,7 @@ struct SettingsView: View {
             Tab("General", systemImage: "gearshape", value: "general") { GeneralSettings() }
             Tab("Security", systemImage: "lock", value: "security") { SecuritySettings() }
             Tab("Integrations", systemImage: "puzzlepiece.extension", value: "integrations") { IntegrationSettings() }
+            Tab("Agents", systemImage: "terminal", value: "agents") { AgentSettings() }
         }
         .frame(width: 560, height: 460)
     }
@@ -227,20 +228,7 @@ private struct RaycastPreviewSheet: View {
                 }
                 .font(.callout)
             }
-            ScrollView([.vertical, .horizontal]) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(preview.diff) { line in
-                        Text(prefix(line.kind) + line.text)
-                            .foregroundStyle(color(line.kind))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(background(line.kind))
-                    }
-                }
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-                .padding(8)
-            }
-            .background(.background.secondary, in: .rect(cornerRadius: 6))
+            DiffLines(lines: preview.diff)
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
@@ -251,6 +239,28 @@ private struct RaycastPreviewSheet: View {
         }
         .padding(20)
         .frame(width: 640, height: 520)
+    }
+}
+
+/// A scrollable, colored line diff of a configuration change.
+struct DiffLines: View {
+    let lines: [LineDiff.Line]
+
+    var body: some View {
+        ScrollView([.vertical, .horizontal]) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(lines) { line in
+                    Text(prefix(line.kind) + line.text)
+                        .foregroundStyle(color(line.kind))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(background(line.kind))
+                }
+            }
+            .font(.system(.caption, design: .monospaced))
+            .textSelection(.enabled)
+            .padding(8)
+        }
+        .background(.background.secondary, in: .rect(cornerRadius: 6))
     }
 
     private func prefix(_ k: LineDiff.Kind) -> String {
@@ -263,5 +273,132 @@ private struct RaycastPreviewSheet: View {
 
     private func background(_ k: LineDiff.Kind) -> Color {
         switch k { case .added: .green.opacity(0.08); case .removed: .red.opacity(0.08); default: .clear }
+    }
+}
+
+// MARK: Agents (optional Claude Code and Codex)
+
+struct AgentSettings: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Form {
+            ForEach(AgentIntegrations.Agent.allCases) { AgentSection(agent: $0) }
+        }
+        .formStyle(.grouped)
+        .onAppear { model.agents.refreshStatus() }
+    }
+}
+
+/// Opt-in setup of Claude Code or Codex: shows the status of the agent's
+/// configuration and writes it only after the user reviewed the change.
+private struct AgentSection: View {
+    @Environment(AppModel.self) private var model
+    let agent: AgentIntegrations.Agent
+    @State private var preview: AgentIntegrations.Preview?
+    @State private var error: String?
+    @State private var confirmDisable = false
+
+    var body: some View {
+        @Bindable var settings = model.settings
+        let agents = model.agents
+        Section {
+            Toggle("Enable \(agent.title) integration", isOn: Binding(
+                get: { agents.isEnabled(agent) },
+                set: { on in if on { agents.setEnabled(agent, true) } else { confirmDisable = true } }))
+            if agents.isEnabled(agent) {
+                LabeledContent("Status", value: statusText(agents.status[agent] ?? .unknown))
+                if agent == .codex {
+                    Picker("Model", selection: $settings.codexModel) {
+                        Text("Automatic (\(agents.codexModel ?? "none"))").tag("")
+                        ForEach(agents.codexModels) { Text($0.name).tag($0.id) }
+                    }
+                    .onChange(of: settings.codexModel) { agents.refreshStatus() }
+                }
+                HStack {
+                    Button("Configure \(agent.title)…") { prepare { try agents.prepare(agent) } }
+                    Spacer()
+                    Button("Remove…", role: .destructive) { prepare { try agents.prepareRemoval(agent) } }
+                }
+                if let b = agents.lastBackup[agent] {
+                    Text("Backup: \(b.path)").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            }
+        } header: {
+            Text(agent.title)
+        } footer: {
+            Text(footer)
+        }
+        .sheet(item: $preview) { p in
+            AgentPreviewSheet(preview: p) {
+                do { try agents.apply(p); error = nil } catch { self.error = error.localizedDescription }
+                preview = nil
+            } cancel: { preview = nil }
+        }
+        .confirmationDialog("Disable the \(agent.title) integration?", isPresented: $confirmDisable) {
+            Button("Remove from \(agent.title)…") {
+                prepare { try agents.prepareRemoval(agent) }
+                agents.setEnabled(agent, false)
+            }
+            Button("Keep \(agent.title) Configuration") { agents.setEnabled(agent, false) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You can remove Copilot Model Bridge’s settings from \(agent.displayPath) (you’ll review the change first) or leave them in place.")
+        }
+    }
+
+    private var footer: String {
+        switch agent {
+        case .claudeCode:
+            "Optional. Points Claude Code at this Mac’s bridge by setting ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN in \(agent.displayPath); nothing else in the file changes. Claude Code then uses your Copilot Claude models."
+        case .codex:
+            "Optional. Writes the profile \(agent.displayPath); your config.toml is not changed. Run codex --profile copilot to use your Copilot GPT models."
+        }
+    }
+
+    private func prepare(_ make: () throws -> AgentIntegrations.Preview?) {
+        do {
+            preview = try make()
+            error = preview == nil ? "\(agent.displayPath) has no Copilot Model Bridge settings to remove." : nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func statusText(_ s: AgentIntegrations.Status) -> String {
+        switch s {
+        case .disabled: "Off"
+        case .notConfigured: "Not configured yet"
+        case .upToDate: "Configured"
+        case .outOfDate: "Out of date (port, API key or model changed)"
+        case .unknown: "Waiting for the model catalog…"
+        case let .error(e): e
+        }
+    }
+}
+
+private struct AgentPreviewSheet: View {
+    let preview: AgentIntegrations.Preview
+    let apply: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(preview.removal ? "Remove Copilot Model Bridge from \(preview.agent.title)" : "Configure \(preview.agent.title)")
+                .font(.title3.bold())
+            Text("\(preview.agent.displayPath) — a backup is saved next to it.")
+                .font(.caption).foregroundStyle(.secondary)
+            DiffLines(lines: preview.diff)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
+                Button(preview.removal ? "Remove" : "Apply", action: apply)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(preview.original == preview.updated)
+            }
+        }
+        .padding(20)
+        .frame(width: 640, height: 480)
     }
 }

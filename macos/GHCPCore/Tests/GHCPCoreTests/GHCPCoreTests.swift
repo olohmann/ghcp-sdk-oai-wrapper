@@ -509,3 +509,109 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         #expect(d.notification?.title == "New Copilot model: X" && d.notification?.body == "New: X")
     }
 }
+
+@Suite struct ClaudeCodeConfigTests {
+    let s = ClaudeCodeConfig.Settings(port: 8080, apiKey: nil)
+
+    @Test func createsSettingsFile() throws {
+        let out = try ClaudeCodeConfig.apply(s, to: "")
+        #expect(out == """
+        {
+          "env": {
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080",
+            "ANTHROPIC_AUTH_TOKEN": "copilot-model-bridge"
+          }
+        }
+
+        """)
+        #expect(ClaudeCodeConfig.isUpToDate(s, in: out) && ClaudeCodeConfig.isPresent(in: out))
+        #expect(try ClaudeCodeConfig.remove(from: out) == "{}\n")
+    }
+
+    @Test func editsOnlyItsKeysAndRestoresTheFile() throws {
+        let original = """
+        {
+            "model": "opus",
+            "permissions": {"allow": ["Bash(git:*)"], "note": "a } brace and \\"quotes\\""},
+            "env": {
+                "DISABLE_TELEMETRY": "1"
+            }
+        }
+
+        """
+        let applied = try ClaudeCodeConfig.apply(s, to: original)
+        #expect(applied == """
+        {
+            "model": "opus",
+            "permissions": {"allow": ["Bash(git:*)"], "note": "a } brace and \\"quotes\\""},
+            "env": {
+                "DISABLE_TELEMETRY": "1",
+                "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080",
+                "ANTHROPIC_AUTH_TOKEN": "copilot-model-bridge"
+            }
+        }
+
+        """)
+        #expect(try ClaudeCodeConfig.apply(s, to: applied) == applied)
+        let keyed = try ClaudeCodeConfig.apply(.init(port: 9090, apiKey: "k\"1"), to: applied)
+        #expect(keyed.contains(#""ANTHROPIC_BASE_URL": "http://127.0.0.1:9090","#) && keyed.contains(#""ANTHROPIC_AUTH_TOKEN": "k\"1""#))
+        #expect(!ClaudeCodeConfig.isUpToDate(s, in: keyed))
+        #expect(try ClaudeCodeConfig.remove(from: keyed) == original)
+
+        let noEnv = "{\n  \"model\": \"opus\"\n}\n"
+        let added = try ClaudeCodeConfig.apply(s, to: noEnv)
+        #expect(added.contains("  \"env\": {\n    \"ANTHROPIC_BASE_URL\""))
+        #expect(try ClaudeCodeConfig.remove(from: added) == noEnv)
+    }
+
+    @Test func rejectsWhatItCannotEditSafely() {
+        #expect(throws: (any Error).self) { try ClaudeCodeConfig.apply(s, to: "{ not json") }
+        #expect(throws: (any Error).self) { try ClaudeCodeConfig.apply(s, to: "{\"env\": \"x\"}") }
+        #expect(throws: (any Error).self) { try ClaudeCodeConfig.apply(s, to: "[1]") }
+    }
+}
+
+@Suite struct CodexConfigTests {
+    let s = CodexConfig.Settings(port: 8080, apiKey: nil, model: "gpt-5.3-codex")
+
+    @Test func ownsItsProfileFile() throws {
+        let text = try CodexConfig.apply(s, to: "")
+        #expect(text == """
+        # Copilot Model Bridge profile for Codex: codex --profile copilot
+        # Written by the Copilot Model Bridge app, which replaces this file when settings change.
+        model_provider = "copilot-model-bridge"
+        model = "gpt-5.3-codex"
+
+        [model_providers.copilot-model-bridge]
+        name = "Copilot Model Bridge"
+        base_url = "http://127.0.0.1:8080/v1"
+        wire_api = "responses"
+
+        """)
+        #expect(CodexConfig.isPresent(in: text) && CodexConfig.isUpToDate(s, in: text))
+        let keyed = try CodexConfig.apply(.init(port: 8080, apiKey: "se\"cret", model: "gpt-6-sol"), to: text)
+        #expect(keyed.contains(#"http_headers = { Authorization = "Bearer se\"cret" }"#) && !CodexConfig.isUpToDate(s, in: keyed))
+        #expect(throws: (any Error).self) { try CodexConfig.apply(s, to: "model = \"mine\"\n") }
+        #expect(CodexConfig.defaultURL.lastPathComponent == "copilot.config.toml")
+    }
+
+    @Test func deletesOnlyAnUnchangedFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "codex-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let f = RaycastConfigFile(url: dir.appending(path: "copilot.config.toml"))
+        try f.write("a\n", expecting: "")
+        #expect(throws: RaycastConfigFile.WriteError.changedOnDisk) { try f.delete(expecting: "b\n") }
+        let backup = try f.delete(expecting: "a\n")
+        #expect(try f.read() == "" && backup.map { try? String(contentsOf: $0, encoding: .utf8) } == "a\n")
+    }
+
+    @Test func prefersCodexModels() {
+        let models = [CopilotModel(id: "claude-x", name: "C", endpoints: ["/v1/messages"]),
+                      CopilotModel(id: "gpt-6-sol", name: "G", endpoints: ["/responses"]),
+                      CopilotModel(id: "gpt-5.3-codex", name: "X", endpoints: ["/responses"]),
+                      CopilotModel(id: "gpt-5.10-codex", name: "Y", status: "disabled", endpoints: ["/responses"])]
+        #expect(CodexConfig.preferredModel(from: models) == "gpt-5.3-codex")
+        #expect(CodexConfig.preferredModel(from: Array(models.prefix(2))) == "gpt-6-sol")
+        #expect(CodexConfig.preferredModel(from: [models[0]]) == nil)
+    }
+}

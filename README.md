@@ -36,20 +36,21 @@ vision, reasoning effort, and file attachments.
 ---
 
 ```text
-OpenAI SDK · Raycast · LangChain · Open WebUI · curl          Ollama clients
-                 │                                                  │
-                 ▼                                                  ▼
-          /v1/chat/completions  ◄───────── one port ─────────►  /api/chat
-                 └──────────────────────────┬───────────────────────┘
-                                            ▼
-        Copilot API (HTTPS): /chat/completions · /responses · /v1/messages
+OpenAI SDK · Raycast · LangChain · curl     Codex     Claude Code     Ollama clients
+                 │                            │            │                 │
+                 ▼                            ▼            ▼                 ▼
+       /v1/chat/completions          /v1/responses   /v1/messages        /api/chat
+                 └────────────────────────────┴─── one port ┴─────────────────┘
+                                              ▼
+           Copilot API (HTTPS): /chat/completions · /responses · /v1/messages
 ```
 
 ## ✨ Features
 
 | | |
 |---|---|
-| 🔌 **Two APIs, one port** | OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) and Ollama-compatible (`/api/chat`, `/api/generate`, `/api/tags`, …), with tools, reasoning and structured output on both. |
+| 🔌 **Every client API, one port** | OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) and Ollama-compatible (`/api/chat`, `/api/generate`, `/api/tags`, …), with tools, reasoning and structured output on both. |
+| 🤖 **Coding agents** | [Claude Code](#-claude-code-and-codex) (`/v1/messages`) and [Codex](#-claude-code-and-codex) (`/v1/responses`) run on your Copilot models, relayed natively without translation. |
 | ⚡ **Streaming** | SSE for OpenAI clients and NDJSON for Ollama clients, with explicit error events instead of silent hangs. |
 | 🛠️ **Tool calling** | Structured OpenAI `tool_calls`, executed by **your** client. Supports multi-round flows, parallel calls, and tools discovered mid-turn. |
 | 👁️ **Vision and files** | `image_url` parts and inline `file` parts (PDF and text) as base64 data URIs. |
@@ -128,8 +129,9 @@ call `GET /v1/models`. Ollama clients use the same server: `OLLAMA_HOST=http://l
 | `GITHUB_TOKEN` | | *(empty)* | GitHub token for Copilot; when empty, `gh auth token` is used |
 | `GH_PATH` | | *(auto)* | Path to the GitHub CLI; defaults to `gh` on `PATH`, then the Homebrew locations |
 | `LOG_LEVEL` | | `info` | `debug`, `info`, `warn`, or `error` |
-| `COMPLETION_TIMEOUT` | | `5m` | Total budget of one chat request, to the last byte (both modes) |
-| `SSE_KEEPALIVE_INTERVAL` | | `15s` | Silence before an OpenAI stream gets a `: keepalive` comment; `0` disables |
+| `COMPLETION_TIMEOUT` | | `5m` | Total budget of one chat request, to the last byte (OpenAI and Ollama chat) |
+| `AGENT_COMPLETION_TIMEOUT` | | `30m` | Total budget of one `/v1/responses` or `/v1/messages` request (agent turns run longer) |
+| `SSE_KEEPALIVE_INTERVAL` | | `15s` | Silence before a stream gets a keepalive (`: keepalive` comment; `ping` event on `/v1/messages`); `0` disables |
 | `ADMIN_ADDR` | | *(disabled)* | Loopback `host:port` for the [admin API](docs/admin-api.md) (`127.0.0.1:0` picks a free port) |
 | `ADMIN_TOKEN` | | *(empty)* | Bearer token for the admin API; required together with `ADMIN_ADDR` |
 
@@ -146,16 +148,16 @@ Copilot runtime.
 
 ### Endpoints
 
-All endpoints are served on the same port. Point OpenAI clients at `http://<host>:8080/v1` and
-Ollama clients at `http://<host>:8080`. The [OpenAPI description](internal/discovery/openapi.json)
-is served at `/openapi.json`.
+All endpoints are served on the same port. Point OpenAI clients at `http://<host>:8080/v1`, and
+Anthropic and Ollama clients at `http://<host>:8080`. The
+[OpenAPI description](internal/discovery/openapi.json) is served at `/openapi.json`.
 
-| OpenAI API | Ollama API | Server *(no auth)* |
+| OpenAI and Anthropic APIs | Ollama API | Server *(no auth)* |
 |---|---|---|
 | `POST /v1/chat/completions`: chat, SSE streaming, tools | `POST /api/chat`: chat, NDJSON streaming, tools | `GET /models`: models page |
-| `GET /v1/models`: models and capabilities | `POST /api/generate`: prompt completion | `GET /openapi.json`: API description |
-| `GET /v1/models/{id}`: one model | `GET /api/tags`, `POST /api/show`, `GET /api/ps`: models | `GET /healthz`, `GET /metrics` |
-| | `GET /api/version`, `GET /` *(no auth)* | |
+| `POST /v1/responses`: Responses API, for [Codex](#-claude-code-and-codex) | `POST /api/generate`: prompt completion | `GET /openapi.json`: API description |
+| `POST /v1/messages`, `/v1/messages/count_tokens`: Messages API, for [Claude Code](#-claude-code-and-codex) | `GET /api/tags`, `POST /api/show`, `GET /api/ps`: models | `GET /healthz`, `GET /metrics` |
+| `GET /v1/models`, `GET /v1/models/{id}`: models and capabilities | `GET /api/version`, `GET /` *(no auth)* | |
 
 With `API_KEY` set, clients send it as `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
@@ -311,6 +313,50 @@ Usage is omitted when Copilot reports none.
 
 </details>
 
+## 🤖 Claude Code and Codex
+
+Coding agents talk to the server in their own APIs, which it relays to the same API at Copilot
+without translation: Claude Code uses the Anthropic Messages API (`/v1/messages`) with Copilot's
+Claude models, Codex the OpenAI Responses API (`/v1/responses`) with Copilot's GPT models. Tools,
+thinking, prompt caching and streaming work as with the vendors' own services, and every request
+is metered like any other.
+
+**Claude Code**: set the base URL and a token (the `API_KEY`, or any value when none is set):
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_AUTH_TOKEN=my-secret
+claude
+```
+
+Or put both under `env` in `~/.claude/settings.json`. Claude Code's model names such as
+`claude-opus-5-5` map to Copilot's `claude-opus-5.5`.
+
+**Codex**: add a profile, `~/.codex/copilot.config.toml`, and run `codex --profile copilot`:
+
+```toml
+model_provider = "copilot-model-bridge"
+model = "gpt-5.3-codex"
+
+[model_providers.copilot-model-bridge]
+name = "Copilot Model Bridge"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+http_headers = { Authorization = "Bearer my-secret" }   # only with API_KEY
+```
+
+The [Mac app](#-copilot-model-bridge-for-macos) can write both configurations for you
+(**Settings → Agents**, opt-in, with a preview of every change).
+
+- Use models of the agent's family: Claude models (`/v1/messages` in their `endpoints`) for
+  Claude Code, models with `/responses` for Codex. Others return **HTTP 400** with a list of
+  suitable models.
+- Requests are stateless: Copilot rejects `store: true` and `previous_response_id`; Codex and
+  Claude Code don't need them.
+- Tool results continue the turn: such requests are sent with `X-Initiator: agent`, so Copilot
+  counts one premium request per prompt, not per tool round.
+- Long turns get `AGENT_COMPLETION_TIMEOUT` (30 minutes) and keepalives while the model thinks.
+
 ## 🔎 Exploring models
 
 GitHub adds and retires Copilot models regularly. The server tracks the catalog and shows it in
@@ -376,6 +422,7 @@ Or grab the signed, notarized DMG from the [latest release](https://github.com/o
 - 📊 **Copilot at a glance:** your account, premium-request quota, and alerts for sign-out, crashes and low quota.
 - 🔎 **Models window:** every model with its capabilities and limits, a **New** badge for recent additions, recently retired models, and optional notifications when GitHub changes the catalog.
 - 🪄 **Raycast, if you want it:** an opt-in integration adds a "GitHub Copilot (local)" provider built from your live model catalog. It shows a diff and asks before writing, and it only ever touches its own block.
+- 🤖 **Claude Code and Codex, if you want them:** opt-in setup in Settings → Agents points Claude Code (`~/.claude/settings.json`) and Codex (a `copilot` profile) at the bridge, after showing you the change.
 - 🔄 **Always current:** Sparkle checks for EdDSA-signed updates once a day.
 
 *First run:* the app needs the GitHub CLI. The Homebrew cask installs it; with the DMG, run `brew install gh` (or install it [another way](https://cli.github.com/)). If the menu shows **Not signed in**, click **Sign In…**: Terminal runs `gh auth login`, and the app picks up the sign-in automatically. Logs are in `~/Library/Logs/CopilotModelBridge/`. Unofficial project, not affiliated with GitHub.
@@ -503,8 +550,11 @@ as one streaming HTTP request; buffered responses are assembled from the stream.
 
 - Requests go to `/chat/completions` unchanged apart from the resolved model, so Copilot
   applies every option it supports and rejects the rest with its own error.
-- Models that only offer the Responses API (current GPT models) and requests with `file`
-  parts are translated to `/responses` or the Anthropic-style `/v1/messages`. Options with no
+- `/v1/responses` and `/v1/messages` are relayed to the same Copilot endpoint byte for byte;
+  the server only resolves the model and reads the stream for metering.
+- Chat Completions requests for models that only offer the Responses API (current GPT models)
+  and requests with `file` parts or JSON schemas are translated to `/responses` or the
+  Anthropic-style `/v1/messages`. Options with no
   equivalent there, such as `presence_penalty`, return **HTTP 400** instead of being dropped.
 - Authentication mirrors the Copilot CLI: the GitHub token is the bearer, with the CLI's
   integration ID; the account's API endpoint, login and quota come from GitHub at startup.

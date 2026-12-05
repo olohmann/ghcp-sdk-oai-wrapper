@@ -154,7 +154,8 @@ brew install --cask olohmann/tap/copilot-model-bridge</code></pre>
             <h2 id="connect-title">Point any client at it</h2>
             <p class="section-intro">Use the base URL from the menu in any OpenAI-compatible
                 SDK, chat app, or tool. Ollama clients use the same port: <code>http://127.0.0.1:8080</code>.
-                To see every model and what it can do, open Models in the menu.</p>
+                To see every model and what it can do, open Models in the menu. Claude Code and Codex
+                can use your Copilot models too: turn them on in Settings → Agents.</p>
             <pre><code>from openai import OpenAI
 
 client = OpenAI(

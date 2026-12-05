@@ -21,6 +21,7 @@ final class AppModel {
     let supervisor = ServerSupervisor()
     let updater = UpdaterService()
     let raycast: RaycastIntegration
+    let agents: AgentIntegrations
 
     private(set) var status: ServerStatus?
     private(set) var stats: ActivityStats?
@@ -47,7 +48,9 @@ final class AppModel {
         settings = AppSettings()
         modelTracker = ModelChangeTracker(store: UserDefaultsTrackerStore())
         raycast = RaycastIntegration(settings: settings)
+        agents = AgentIntegrations(settings: settings)
         raycast.model = self
+        agents.model = self
         supervisor.onCrash = { [weak self] in self?.notifyCrash() }
     }
 
@@ -57,7 +60,9 @@ final class AppModel {
         settings = AppSettings(sample: ())
         modelTracker = sample.modelTracker
         raycast = RaycastIntegration(settings: settings, sampleStatus: .upToDate)
+        agents = AgentIntegrations(settings: settings, sampleStatus: .upToDate)
         raycast.model = self
+        agents.model = self
         loadSample(sample)
     }
 
@@ -82,6 +87,7 @@ final class AppModel {
     /// thread), then starts the server.
     func startServer() {
         appliedSignature = settings.launchSignature
+        agents.refreshStatus()
         startGeneration += 1
         let generation = startGeneration
         Task {
@@ -236,6 +242,7 @@ final class AppModel {
         if let note = modelTracker.update(snapshot.models).notification {
             notify(id: "models", title: note.title, body: note.body, every: 0)
         }
+        agents.refreshStatus()
     }
 
     func refreshHealth() async {
@@ -460,5 +467,136 @@ final class RaycastIntegration {
     private func masked(_ lines: [LineDiff.Line], _ texts: String...) -> [LineDiff.Line] {
         let key = model?.appliedSignature?.apiKey ?? settings.apiKey
         return RaycastConfig.maskSecrets(lines, from: texts + (key.isEmpty ? [] : ["api_keys:\n  k: \(key)\n"]))
+    }
+}
+
+/// The optional, opt-in Claude Code and Codex integrations: they point each
+/// agent at the bridge. A disabled integration never reads or writes the
+/// agent's configuration.
+@MainActor @Observable
+final class AgentIntegrations {
+    enum Agent: String, CaseIterable, Identifiable {
+        case claudeCode, codex
+
+        var id: String { rawValue }
+        var title: String { self == .claudeCode ? "Claude Code" : "Codex" }
+        var displayPath: String { self == .claudeCode ? "~/.claude/settings.json" : "~/.codex/copilot.config.toml" }
+    }
+
+    enum Status: Equatable {
+        case disabled, notConfigured, upToDate, outOfDate, unknown, error(String)
+    }
+
+    struct Preview: Identifiable {
+        let id = UUID()
+        let agent: Agent
+        let removal: Bool
+        let original: String
+        let updated: String
+        let diff: [LineDiff.Line]
+    }
+
+    private let settings: AppSettings
+    weak var model: AppModel?
+    private(set) var status: [Agent: Status] = [:]
+    var lastBackup: [Agent: URL] = [:]
+    /// Fixed status for screenshot mode; the agents' files are never read then.
+    private let sampleStatus: Status?
+
+    init(settings: AppSettings, sampleStatus: Status? = nil) {
+        self.settings = settings
+        self.sampleStatus = sampleStatus
+        refreshStatus()
+    }
+
+    func isEnabled(_ agent: Agent) -> Bool {
+        agent == .claudeCode ? settings.claudeCodeEnabled : settings.codexEnabled
+    }
+
+    func setEnabled(_ agent: Agent, _ on: Bool) {
+        if agent == .claudeCode { settings.claudeCodeEnabled = on } else { settings.codexEnabled = on }
+        refreshStatus()
+    }
+
+    func file(_ agent: Agent) -> RaycastConfigFile {
+        RaycastConfigFile(url: agent == .claudeCode ? ClaudeCodeConfig.defaultURL : CodexConfig.defaultURL)
+    }
+
+    private var port: Int { model?.appliedSignature?.port ?? settings.port }
+    private var apiKey: String { model?.appliedSignature?.apiKey ?? settings.apiKey }
+
+    /// The Codex profile's model: the user's pick, else one from the catalog.
+    var codexModel: String? {
+        if !settings.codexModel.isEmpty { return settings.codexModel }
+        return CodexConfig.preferredModel(from: model?.models?.models ?? [])
+    }
+
+    var codexModels: [CopilotModel] {
+        (model?.models?.models ?? []).filter { $0.isAvailable && $0.endpoints.contains("/responses") }
+    }
+
+    private func updated(_ agent: Agent, from text: String) throws -> String {
+        switch agent {
+        case .claudeCode:
+            return try ClaudeCodeConfig.apply(.init(port: port, apiKey: apiKey), to: text)
+        case .codex:
+            guard let m = codexModel else { throw RaycastConfig.ConfigError.unsupportedFormat("model catalog not loaded yet") }
+            return try CodexConfig.apply(.init(port: port, apiKey: apiKey, model: m), to: text)
+        }
+    }
+
+    func refreshStatus() {
+        for agent in Agent.allCases {
+            guard isEnabled(agent) else { status[agent] = .disabled; continue }
+            if let sampleStatus { status[agent] = sampleStatus; continue }
+            do {
+                let text = try file(agent).read()
+                let present = agent == .claudeCode ? ClaudeCodeConfig.isPresent(in: text) : CodexConfig.isPresent(in: text)
+                if !present { status[agent] = .notConfigured; continue }
+                if agent == .codex, codexModel == nil { status[agent] = .unknown; continue }
+                status[agent] = try updated(agent, from: text) == text ? .upToDate : .outOfDate
+            } catch {
+                status[agent] = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    func prepare(_ agent: Agent) throws -> Preview {
+        let original = try file(agent).read()
+        let new = try updated(agent, from: original)
+        return Preview(agent: agent, removal: false, original: original, updated: new, diff: masked(original, new))
+    }
+
+    /// Claude Code: the settings without the bridge's keys. Codex: no
+    /// profile file (it is deleted).
+    func prepareRemoval(_ agent: Agent) throws -> Preview? {
+        let original = try file(agent).read()
+        let new: String
+        switch agent {
+        case .claudeCode: new = try ClaudeCodeConfig.remove(from: original)
+        case .codex:
+            guard CodexConfig.isPresent(in: original) else { return nil }
+            new = ""
+        }
+        guard new != original else { return nil }
+        return Preview(agent: agent, removal: true, original: original, updated: new, diff: masked(original, new))
+    }
+
+    func apply(_ preview: Preview) throws {
+        let file = file(preview.agent)
+        if preview.agent == .codex, preview.removal {
+            lastBackup[preview.agent] = try file.delete(expecting: preview.original)
+        } else {
+            lastBackup[preview.agent] = try file.write(preview.updated, expecting: preview.original)
+        }
+        refreshStatus()
+    }
+
+    /// Hides the client API key in previews.
+    private func masked(_ old: String, _ new: String) -> [LineDiff.Line] {
+        let lines = LineDiff.compute(old: old, new: new)
+        let key = apiKey
+        guard key.count >= 4 else { return lines }
+        return lines.map { var l = $0; l.text = l.text.replacingOccurrences(of: key, with: "••••••"); return l }
     }
 }
