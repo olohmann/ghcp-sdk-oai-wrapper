@@ -11,7 +11,7 @@ A small, stateless Go server that turns GitHub Copilot's model API into drop-in
 streaming, tool calling, vision, reasoning, structured output, and file attachments.
 
 > **2.0 beta (branch `feature/direct-http`):** released as the pre-release
-> [v2.0.0-beta.1](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/tag/v2.0.0-beta.1). This version calls Copilot's model API over HTTP instead of
+> [v2.0.0-beta.2](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/tag/v2.0.0-beta.2). This version calls Copilot's model API over HTTP instead of
 > driving the [Copilot SDK](https://github.com/github/copilot-sdk) and CLI. It uses Copilot
 > service endpoints that are not a documented public API: they can change without notice, and
 > GitHub may treat unusual automated use as abuse. The stable 1.x line (`main`, Docker `latest`,
@@ -73,7 +73,7 @@ OpenAI SDK · Raycast · LangChain · curl     Codex     Claude Code     Ollama 
 docker run --rm -p 8080:8080 \
   -e GITHUB_TOKEN=gho_your_github_token \
   -e API_KEY=my-secret \
-  ghcr.io/olohmann/ghcp-sdk-oai-wrapper:2.0.0-beta.1
+  ghcr.io/olohmann/ghcp-sdk-oai-wrapper:2.0.0-beta.2
 ```
 
 The `latest` tag is the stable 1.x release, which still uses the Copilot CLI.
@@ -420,8 +420,8 @@ curl -s localhost:8080/v1/models?all=true -H "Authorization: Bearer my-secret" \
   </picture>
 </p>
 
-**2.0 beta:** download `CopilotModelBridge-2.0.0-beta.1-arm64.dmg` from the
-[v2.0.0-beta.1 pre-release](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/tag/v2.0.0-beta.1) and replace the installed app; you also need the
+**2.0 beta:** download `CopilotModelBridge-2.0.0-beta.2-arm64.dmg` from the
+[v2.0.0-beta.2 pre-release](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/tag/v2.0.0-beta.2) and replace the installed app; you also need the
 GitHub CLI (`brew install gh`). The beta is not offered through in-app updates or Homebrew; the
 final 2.0.0 reaches beta users through the normal update feed.
 
@@ -502,7 +502,7 @@ VERSION=1.2.3 make docker-build
 ```bash
 helm install copilot-proxy \
   oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper/charts/ghcp-sdk-oai-wrapper \
-  --version 2.0.0-beta.1 \
+  --version 2.0.0-beta.2 \
   --set secrets.githubToken=gho_... \
   --set secrets.apiKey=my-secret
 ```
@@ -513,7 +513,7 @@ Use an externally managed secret with the keys `GITHUB_TOKEN` and, optionally, `
 kubectl create secret generic copilot-proxy-secret \
   --from-literal=GITHUB_TOKEN=gho_... --from-literal=API_KEY=my-secret
 helm install copilot-proxy oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper/charts/ghcp-sdk-oai-wrapper \
-  --version 2.0.0-beta.1 --set secrets.existingSecret=copilot-proxy-secret
+  --version 2.0.0-beta.2 --set secrets.existingSecret=copilot-proxy-secret
 ```
 
 | Value | Default | Description |
@@ -593,9 +593,9 @@ as one streaming HTTP request; buffered responses are assembled from the stream.
 cosign verify \
   --certificate-identity-regexp "https://github.com/olohmann/ghcp-sdk-oai-wrapper/" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  ghcr.io/olohmann/ghcp-sdk-oai-wrapper:2.0.0-beta.1
+  ghcr.io/olohmann/ghcp-sdk-oai-wrapper:2.0.0-beta.2
 
-gh attestation verify oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper:2.0.0-beta.1 --owner olohmann
+gh attestation verify oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper:2.0.0-beta.2 --owner olohmann
 ```
 
 ## 🧑‍💻 Development
