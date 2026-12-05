@@ -124,7 +124,7 @@ func TestChatCompletions_ToolHistoryNewUserTurn(t *testing.T) {
 					payload["tools"] = reasoningTestTools()
 				}
 				rec := httptest.NewRecorder()
-				ChatCompletions(client, nil, silentLogger()).ServeHTTP(rec, reasoningTestRequest(t, payload))
+				ChatCompletions(client, nil, silentLogger(), Options{}).ServeHTTP(rec, reasoningTestRequest(t, payload))
 				if client.createCalls != 1 {
 					t.Fatalf("new user turn should create a new session, got %d calls: %s", client.createCalls, rec.Body.String())
 				}
@@ -146,7 +146,7 @@ func TestChatCompletions_ToolResumeWithoutDeclarations(t *testing.T) {
 				},
 			}
 			rec := httptest.NewRecorder()
-			ChatCompletions(client, nil, silentLogger()).ServeHTTP(rec, reasoningTestRequest(t, payload))
+			ChatCompletions(client, nil, silentLogger(), Options{}).ServeHTTP(rec, reasoningTestRequest(t, payload))
 			if rec.Code != http.StatusConflict || client.createCalls != 0 {
 				t.Fatalf("tool continuation must not create a fresh session: status=%d calls=%d body=%s", rec.Code, client.createCalls, rec.Body.String())
 			}

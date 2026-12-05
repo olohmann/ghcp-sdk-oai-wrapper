@@ -15,6 +15,7 @@ import (
 
 	copilot "github.com/github/copilot-sdk/go"
 
+	wrapper "github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/metrics"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/oai"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/observe"
@@ -29,11 +30,25 @@ type chatClient interface {
 	ReleaseSession(*copilot.Session)
 }
 
+// Options tunes the chat completions handler. The zero value uses defaults.
+type Options struct {
+	// CompletionTimeout is the total budget of one request; values <= 0 use
+	// five minutes.
+	CompletionTimeout time.Duration
+	// SSEKeepAlive is how long a stream may stay silent before a keepalive
+	// comment is written; values <= 0 disable keepalives.
+	SSEKeepAlive time.Duration
+}
+
 // ChatCompletions returns the handler for POST /v1/chat/completions. The
 // registry holds parked tool sessions for faithful OpenAI tool round-trips; it
 // may be nil when tool-calling is not needed (e.g. in tests exercising the
 // method guard).
-func ChatCompletions(client chatClient, registry *ToolSessionRegistry, logger *slog.Logger) http.HandlerFunc {
+func ChatCompletions(client chatClient, registry *ToolSessionRegistry, logger *slog.Logger, opts Options) http.HandlerFunc {
+	budget := opts.CompletionTimeout
+	if budget <= 0 {
+		budget = defaultCompletionTimeout
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			oai.WriteError(w, http.StatusMethodNotAllowed, "method not allowed", "invalid_request_error")
@@ -58,7 +73,7 @@ func ChatCompletions(client chatClient, registry *ToolSessionRegistry, logger *s
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(r.Context(), completionTimeout)
+		ctx, cancel := context.WithTimeout(r.Context(), budget)
 		defer cancel()
 		r = r.WithContext(ctx)
 
@@ -75,7 +90,7 @@ func ChatCompletions(client chatClient, registry *ToolSessionRegistry, logger *s
 		// or expired parked session yields HTTP 409 (there is no replay fallback).
 		if hasToolResults(req.Messages) {
 			if req.Stream {
-				handleToolResumeStreaming(r.Context(), w, registry, &req, reqLogger)
+				handleToolResumeStreaming(r.Context(), w, registry, &req, opts.SSEKeepAlive, reqLogger)
 			} else {
 				handleToolResumeNonStreaming(r.Context(), w, registry, &req, reqLogger)
 			}
@@ -98,7 +113,7 @@ func ChatCompletions(client chatClient, registry *ToolSessionRegistry, logger *s
 		// requests, and parks the live session for the follow-up turn.
 		if requestHasTools(&req) {
 			if req.Stream {
-				handleToolEmitStreaming(r.Context(), w, client, registry, &req, reqLogger)
+				handleToolEmitStreaming(r.Context(), w, client, registry, &req, opts.SSEKeepAlive, reqLogger)
 			} else {
 				handleToolEmitNonStreaming(r.Context(), w, client, registry, &req, reqLogger)
 			}
@@ -106,7 +121,7 @@ func ChatCompletions(client chatClient, registry *ToolSessionRegistry, logger *s
 		}
 
 		if req.Stream {
-			handleStreaming(r.Context(), w, client, &req, reqLogger)
+			handleStreaming(r.Context(), w, client, &req, opts.SSEKeepAlive, reqLogger)
 		} else {
 			handleNonStreaming(r.Context(), w, client, &req, reqLogger)
 		}
@@ -166,7 +181,6 @@ func handleNonStreaming(ctx context.Context, w http.ResponseWriter, client chatC
 		"model", req.Model,
 		"stream", false,
 		"messages", len(req.Messages),
-		"preview", truncate(req.Messages[len(req.Messages)-1].Content.TextContent(), 80),
 	)
 
 	attachments, err := extractAttachments(req.Messages, logger)
@@ -189,18 +203,17 @@ func handleNonStreaming(ctx context.Context, w http.ResponseWriter, client chatC
 	}
 	defer client.ReleaseSession(session)
 	defer observe.WatchSession(observe.From(ctx), session)()
+	usage, stopUsage := wrapper.TrackUsage(session)
+	defer stopUsage()
 
-	sendCtx, cancel := context.WithTimeout(ctx, completionTimeout)
-	defer cancel()
-
-	reply, err := session.SendAndWait(sendCtx, copilot.MessageOptions{
+	reply, err := session.SendAndWait(ctx, copilot.MessageOptions{
 		Prompt:      prompt,
 		Attachments: attachments,
 	})
 	if err != nil {
 		logger.Error("failed to send message", "error", err)
 		metrics.RecordCompletion(req.Model, false, "error", time.Since(start))
-		writeCompletionOperationError(sendCtx, w, nil, "failed to get completion", logger)
+		writeCompletionOperationError(ctx, w, nil, "failed to get completion", logger)
 		return
 	}
 
@@ -227,19 +240,19 @@ func handleNonStreaming(ctx context.Context, w http.ResponseWriter, client chatC
 				FinishReason: oai.StringPtr("stop"),
 			},
 		},
+		Usage: usageOf(usage),
 	}
 
 	metrics.RecordCompletion(req.Model, false, "success", time.Since(start))
 	oai.WriteJSON(w, http.StatusOK, resp)
 }
 
-func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClient, req *oai.ChatCompletionRequest, logger *slog.Logger) {
+func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClient, req *oai.ChatCompletionRequest, keepAlive time.Duration, logger *slog.Logger) {
 	start := time.Now()
 	logger.Info("chat completion request",
 		"model", req.Model,
 		"stream", true,
 		"messages", len(req.Messages),
-		"preview", truncate(req.Messages[len(req.Messages)-1].Content.TextContent(), 80),
 	)
 
 	attachments, err := extractAttachments(req.Messages, logger)
@@ -259,6 +272,7 @@ func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClie
 		return
 	}
 	defer sse.Close()
+	sse.StartKeepAlive(keepAlive)
 
 	prompt := buildPrompt(req.Messages)
 	session, err := createSession(ctx, client, req, true, nil)
@@ -270,6 +284,8 @@ func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClie
 	}
 	defer client.ReleaseSession(session)
 	defer observe.WatchSession(observe.From(ctx), session)()
+	usage, stopUsage := wrapper.TrackUsage(session)
+	defer stopUsage()
 
 	completionID := oai.NewCompletionID()
 	created := oai.NowUnix()
@@ -375,6 +391,9 @@ func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClie
 			ID: completionID, Object: "chat.completion.chunk", Created: created, Model: req.Model,
 			Choices: []oai.Choice{{Index: 0, Delta: &oai.DeltaMessage{}, FinishReason: oai.StringPtr("stop")}},
 		})
+		if chunk := usageChunk(req, completionID, created, usage); chunk != nil {
+			_ = sse.WriteEvent(chunk)
+		}
 		_ = sse.WriteDone()
 	case <-ctx.Done():
 		state.failResponse(ctx, w, sse, req, start, logger.With("got_delta", gotDelta.Load(), "write_errors", writeErrors.Load()))

@@ -40,6 +40,12 @@ type Config struct {
 	ToolSessionTTL time.Duration
 	// DefaultModel is the model used when a request does not specify one.
 	DefaultModel string
+	// CompletionTimeout is the total budget of one chat request, from session
+	// setup to the final response byte.
+	CompletionTimeout time.Duration
+	// SSEKeepAlive is how long an OpenAI stream may stay silent before a
+	// keepalive comment is written. Zero disables keepalives.
+	SSEKeepAlive time.Duration
 	// ToolSessionMaxParked caps the number of concurrently parked tool sessions.
 	// When the cap is reached the oldest parked session is evicted.
 	ToolSessionMaxParked int
@@ -48,6 +54,12 @@ type Config struct {
 // DefaultModel is the built-in fallback model: fast (sub-second time to first
 // token), in the cheapest price tier, and strong at summarisation.
 const DefaultModel = "claude-haiku-5.5"
+
+// DefaultCompletionTimeout is the default total budget of one chat request.
+const DefaultCompletionTimeout = 5 * time.Minute
+
+// DefaultSSEKeepAlive is the default silence before an SSE keepalive comment.
+const DefaultSSEKeepAlive = 15 * time.Second
 
 // Load reads configuration from environment variables.
 func Load() *Config {
@@ -65,6 +77,8 @@ func Load() *Config {
 		DefaultModel:         envOrDefault("DEFAULT_MODEL", DefaultModel),
 		ToolSessionTTL:       envDurationOrDefault("TOOL_SESSION_TTL", 10*time.Minute),
 		ToolSessionMaxParked: envIntOrDefault("TOOL_SESSION_MAX_PARKED", 256),
+		CompletionTimeout:    envPositiveDurationOrDefault("COMPLETION_TIMEOUT", DefaultCompletionTimeout),
+		SSEKeepAlive:         envDurationOrDefault("SSE_KEEPALIVE_INTERVAL", DefaultSSEKeepAlive),
 	}
 }
 
@@ -97,12 +111,22 @@ func envOrDefault(key, fallback string) string {
 }
 
 // envDurationOrDefault parses a Go duration string (e.g. "10m", "30s") from the
-// environment, falling back to the default on absence or parse error.
+// environment, falling back to the default on absence, parse error, or a
+// negative value. Zero is kept, so callers decide what it means.
 func envDurationOrDefault(key string, fallback time.Duration) time.Duration {
 	if v := os.Getenv(key); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
 			return d
 		}
+	}
+	return fallback
+}
+
+// envPositiveDurationOrDefault is like envDurationOrDefault but also falls back
+// on zero.
+func envPositiveDurationOrDefault(key string, fallback time.Duration) time.Duration {
+	if d := envDurationOrDefault(key, fallback); d > 0 {
+		return d
 	}
 	return fallback
 }

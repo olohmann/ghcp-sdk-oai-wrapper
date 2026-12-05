@@ -104,11 +104,12 @@ func main() {
 
 	var authExempt []string
 	var toolRegistry *handler.ToolSessionRegistry
+	ollamaOpts := ollama.HandlerOptions{CompletionTimeout: cfg.CompletionTimeout}
 	switch cfg.Mode {
 	case "ollama":
 		mux.HandleFunc("/", ollama.Root(version))
-		mux.HandleFunc("/api/chat", ollama.Chat(client, logger))
-		mux.HandleFunc("/api/generate", ollama.Generate(client, logger))
+		mux.HandleFunc("/api/chat", ollama.Chat(client, logger, ollamaOpts))
+		mux.HandleFunc("/api/generate", ollama.Generate(client, logger, ollamaOpts))
 		mux.HandleFunc("/api/tags", ollama.Tags(client, logger))
 		mux.HandleFunc("/api/show", ollama.Show(client, logger))
 		mux.HandleFunc("/api/version", ollama.Version(version))
@@ -117,7 +118,7 @@ func main() {
 		toolRegistry = handler.NewToolSessionRegistry(cfg.ToolSessionTTL, cfg.ToolSessionMaxParked, client.ReleaseSession, logger)
 		toolRegistry.StartGC(context.Background())
 		mux.HandleFunc("/healthz", handler.Health())
-		mux.HandleFunc("/v1/chat/completions", handler.ChatCompletions(client, toolRegistry, logger))
+		mux.HandleFunc("/v1/chat/completions", handler.ChatCompletions(client, toolRegistry, logger, handler.Options{CompletionTimeout: cfg.CompletionTimeout, SSEKeepAlive: cfg.SSEKeepAlive}))
 		mux.HandleFunc("/v1/models", handler.Models(client, logger))
 		authExempt = []string{"/healthz", "/metrics"}
 	}
@@ -132,9 +133,11 @@ func main() {
 	})
 	authMiddleware := middleware.Auth(cfg.APIKey, authExempt...)
 	srv := &http.Server{
-		Handler:      metrics.Middleware(trackRequests(authMiddleware(mux))),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 10 * time.Minute, // Long timeout for streaming
+		Handler:     metrics.Middleware(trackRequests(authMiddleware(mux))),
+		ReadTimeout: 30 * time.Second,
+		// Streams stay open for the whole completion budget; the margin
+		// leaves room to deliver a timeout error before the connection closes.
+		WriteTimeout: cfg.CompletionTimeout + time.Minute,
 		IdleTimeout:  120 * time.Second,
 	}
 

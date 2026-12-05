@@ -71,7 +71,7 @@ All responses are JSON. Timestamps use RFC 3339.
 | `success` | The request completed normally |
 | `tool_calls` | The model called tools and the session is parked, waiting for results |
 | `error` | An SDK error was reported, or the response status was 4xx/5xx |
-| `timeout` | The five-minute completion budget expired (HTTP 504) |
+| `timeout` | The completion budget (`COMPLETION_TIMEOUT`, five minutes by default) expired (HTTP 504) |
 | `cancelled` | The client disconnected before the request finished |
 
 Event `type` is `started`, `updated` (first token, tool call, or error), or `finished`.

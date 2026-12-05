@@ -10,6 +10,7 @@ import (
 
 	copilot "github.com/github/copilot-sdk/go"
 
+	wrapper "github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/metrics"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/oai"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/observe"
@@ -31,7 +32,6 @@ func handleToolEmitNonStreaming(ctx context.Context, w http.ResponseWriter, clie
 		"stream", false,
 		"messages", len(req.Messages),
 		"tools", len(req.Tools),
-		"preview", truncate(req.Messages[len(req.Messages)-1].Content.TextContent(), 80),
 	)
 
 	attachments, err := extractAttachments(req.Messages, logger)
@@ -63,6 +63,8 @@ func handleToolEmitNonStreaming(ctx context.Context, w http.ResponseWriter, clie
 		}
 	}()
 	defer observe.WatchSession(observe.From(ctx), session)()
+	usage, stopUsage := wrapper.TrackUsage(session)
+	defer stopUsage()
 
 	var mu sync.Mutex
 	var events []*copilot.ExternalToolRequestedData
@@ -122,7 +124,7 @@ func handleToolEmitNonStreaming(ctx context.Context, w http.ResponseWriter, clie
 		parked = true // ownership transferred to the registry; skip Disconnect
 		logger.Info("tool calls emitted; session parked", "count", len(calls), "token", token)
 		metrics.RecordCompletion(req.Model, false, "success", time.Since(start))
-		oai.WriteJSON(w, http.StatusOK, toolCallsResponse(req, calls))
+		oai.WriteJSON(w, http.StatusOK, toolCallsResponse(req, calls, usageOf(usage)))
 
 	case <-state.done:
 		if state.failResponse(ctx, w, nil, req, start, logger) {
@@ -132,7 +134,7 @@ func handleToolEmitNonStreaming(ctx context.Context, w http.ResponseWriter, clie
 		text := finalText
 		mu.Unlock()
 		metrics.RecordCompletion(req.Model, false, "success", time.Since(start))
-		oai.WriteJSON(w, http.StatusOK, stopResponse(req, text))
+		oai.WriteJSON(w, http.StatusOK, stopResponse(req, text, usageOf(usage)))
 
 	case <-ctx.Done():
 		state.failResponse(ctx, w, nil, req, start, logger)
@@ -143,14 +145,13 @@ func handleToolEmitNonStreaming(ctx context.Context, w http.ResponseWriter, clie
 // handleToolEmitNonStreaming. Text answers stream as content deltas; tool calls
 // stream as tool_calls deltas followed by a final chunk with
 // finish_reason:"tool_calls".
-func handleToolEmitStreaming(ctx context.Context, w http.ResponseWriter, client chatClient, registry *ToolSessionRegistry, req *oai.ChatCompletionRequest, logger *slog.Logger) {
+func handleToolEmitStreaming(ctx context.Context, w http.ResponseWriter, client chatClient, registry *ToolSessionRegistry, req *oai.ChatCompletionRequest, keepAlive time.Duration, logger *slog.Logger) {
 	start := time.Now()
 	logger.Info("chat completion request",
 		"model", req.Model,
 		"stream", true,
 		"messages", len(req.Messages),
 		"tools", len(req.Tools),
-		"preview", truncate(req.Messages[len(req.Messages)-1].Content.TextContent(), 80),
 	)
 
 	attachments, err := extractAttachments(req.Messages, logger)
@@ -170,6 +171,7 @@ func handleToolEmitStreaming(ctx context.Context, w http.ResponseWriter, client 
 		return
 	}
 	defer sse.Close()
+	sse.StartKeepAlive(keepAlive)
 
 	// The session is parked (kept alive) between turn-1 and turn-2, so it must
 	// outlive this HTTP request: create and drive it with a detached context.
@@ -190,6 +192,8 @@ func handleToolEmitStreaming(ctx context.Context, w http.ResponseWriter, client 
 		}
 	}()
 	defer observe.WatchSession(observe.From(ctx), session)()
+	usage, stopUsage := wrapper.TrackUsage(session)
+	defer stopUsage()
 
 	completionID := oai.NewCompletionID()
 	created := oai.NowUnix()
@@ -283,6 +287,9 @@ func handleToolEmitStreaming(ctx context.Context, w http.ResponseWriter, client 
 		registry.store(token, session, pending, requestedReasoningEffort(req))
 		parked = true // ownership transferred to the registry; skip Disconnect
 		streamToolCalls(send, completionID, created, req.Model, calls)
+		if chunk := usageChunk(req, completionID, created, usage); chunk != nil {
+			send(*chunk)
+		}
 		finish()
 		logger.Info("tool calls emitted; session parked", "count", len(calls), "token", token)
 		metrics.RecordCompletion(req.Model, true, "success", time.Since(start))
@@ -295,6 +302,9 @@ func handleToolEmitStreaming(ctx context.Context, w http.ResponseWriter, client 
 			ID: completionID, Object: "chat.completion.chunk", Created: created, Model: req.Model,
 			Choices: []oai.Choice{{Index: 0, Delta: &oai.DeltaMessage{}, FinishReason: oai.StringPtr("stop")}},
 		})
+		if chunk := usageChunk(req, completionID, created, usage); chunk != nil {
+			send(*chunk)
+		}
 		finish()
 		metrics.RecordCompletion(req.Model, true, "success", time.Since(start))
 
@@ -350,7 +360,7 @@ func collectDebounce(ctx context.Context, ch <-chan struct{}, d time.Duration) {
 }
 
 // toolCallsResponse builds a non-streaming response carrying tool_calls.
-func toolCallsResponse(req *oai.ChatCompletionRequest, calls []oai.ToolCall) oai.ChatCompletionResponse {
+func toolCallsResponse(req *oai.ChatCompletionRequest, calls []oai.ToolCall, usage *oai.Usage) oai.ChatCompletionResponse {
 	return oai.ChatCompletionResponse{
 		ID:      oai.NewCompletionID(),
 		Object:  "chat.completion",
@@ -361,11 +371,12 @@ func toolCallsResponse(req *oai.ChatCompletionRequest, calls []oai.ToolCall) oai
 			Message:      &oai.Message{Role: "assistant", Content: oai.NewTextContent(""), ToolCalls: calls},
 			FinishReason: oai.StringPtr("tool_calls"),
 		}},
+		Usage: usage,
 	}
 }
 
 // stopResponse builds a normal non-streaming text response.
-func stopResponse(req *oai.ChatCompletionRequest, text string) oai.ChatCompletionResponse {
+func stopResponse(req *oai.ChatCompletionRequest, text string, usage *oai.Usage) oai.ChatCompletionResponse {
 	return oai.ChatCompletionResponse{
 		ID:      oai.NewCompletionID(),
 		Object:  "chat.completion",
@@ -376,5 +387,6 @@ func stopResponse(req *oai.ChatCompletionRequest, text string) oai.ChatCompletio
 			Message:      &oai.Message{Role: "assistant", Content: oai.NewTextContent(text)},
 			FinishReason: oai.StringPtr("stop"),
 		}},
+		Usage: usage,
 	}
 }

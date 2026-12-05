@@ -109,3 +109,27 @@ func TestListenAddr(t *testing.T) {
 		t.Errorf("--host listen addr = %q", got)
 	}
 }
+
+func TestCompletionTimeoutAndKeepAlive(t *testing.T) {
+	t.Setenv("COMPLETION_TIMEOUT", "")
+	t.Setenv("SSE_KEEPALIVE_INTERVAL", "")
+	cfg := config.Load()
+	if cfg.CompletionTimeout != config.DefaultCompletionTimeout || cfg.SSEKeepAlive != config.DefaultSSEKeepAlive {
+		t.Fatalf("defaults: timeout=%s keepalive=%s", cfg.CompletionTimeout, cfg.SSEKeepAlive)
+	}
+
+	t.Setenv("COMPLETION_TIMEOUT", "90s")
+	t.Setenv("SSE_KEEPALIVE_INTERVAL", "0")
+	cfg = config.Load()
+	if cfg.CompletionTimeout != 90*time.Second || cfg.SSEKeepAlive != 0 {
+		t.Fatalf("overrides: timeout=%s keepalive=%s", cfg.CompletionTimeout, cfg.SSEKeepAlive)
+	}
+
+	// A zero or invalid budget would make every request fail immediately.
+	for _, v := range []string{"0", "-1m", "soon"} {
+		t.Setenv("COMPLETION_TIMEOUT", v)
+		if got := config.Load().CompletionTimeout; got != config.DefaultCompletionTimeout {
+			t.Errorf("COMPLETION_TIMEOUT=%q gave %s, want default", v, got)
+		}
+	}
+}

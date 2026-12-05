@@ -5,6 +5,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	wrapper "github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 )
 
 func TestBuildPrompt_SingleMessage(t *testing.T) {
@@ -69,7 +71,7 @@ func TestExtractSystemMessage_None(t *testing.T) {
 }
 
 func TestChat_MethodNotAllowed(t *testing.T) {
-	h := Chat(nil, nil)
+	h := Chat((*wrapper.Client)(nil), nil, HandlerOptions{})
 	req := httptest.NewRequest(http.MethodGet, "/api/chat", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -80,7 +82,7 @@ func TestChat_MethodNotAllowed(t *testing.T) {
 }
 
 func TestChat_MissingModel(t *testing.T) {
-	h := Chat(nil, nil)
+	h := Chat((*wrapper.Client)(nil), nil, HandlerOptions{})
 	body := `{"messages":[{"role":"user","content":"hi"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body))
 	rec := httptest.NewRecorder()
@@ -92,7 +94,7 @@ func TestChat_MissingModel(t *testing.T) {
 }
 
 func TestChat_MissingMessages(t *testing.T) {
-	h := Chat(nil, nil)
+	h := Chat((*wrapper.Client)(nil), nil, HandlerOptions{})
 	body := `{"model":"test"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body))
 	rec := httptest.NewRecorder()

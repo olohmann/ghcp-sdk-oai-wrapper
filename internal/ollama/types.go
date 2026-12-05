@@ -98,12 +98,14 @@ type GenerateResponse struct {
 
 // GenerateStreamChunk is a single NDJSON chunk in streaming generate mode.
 type GenerateStreamChunk struct {
-	Model         string `json:"model"`
-	CreatedAt     string `json:"created_at"`
-	Response      string `json:"response"`
-	Done          bool   `json:"done"`
-	DoneReason    string `json:"done_reason,omitempty"`
-	TotalDuration int64  `json:"total_duration,omitempty"`
+	Model           string `json:"model"`
+	CreatedAt       string `json:"created_at"`
+	Response        string `json:"response"`
+	Done            bool   `json:"done"`
+	DoneReason      string `json:"done_reason,omitempty"`
+	TotalDuration   int64  `json:"total_duration,omitempty"`
+	PromptEvalCount int    `json:"prompt_eval_count,omitempty"`
+	EvalCount       int    `json:"eval_count,omitempty"`
 }
 
 // TagsResponse is the GET /api/tags response.

@@ -242,7 +242,7 @@ func TestToolResume_UpdatesDeclarationsBeforeResults(t *testing.T) {
 					payload["tools"] = json.RawMessage(tt.tools)
 				}
 				rec := httptest.NewRecorder()
-				ChatCompletions(&reasoningTestClient{}, registry, silentLogger()).ServeHTTP(rec, reasoningTestRequest(t, payload))
+				ChatCompletions(&reasoningTestClient{}, registry, silentLogger(), Options{}).ServeHTTP(rec, reasoningTestRequest(t, payload))
 				var calls []toolUpdateRPCRequest
 				for len(requests) > 0 {
 					calls = append(calls, <-requests)
@@ -308,7 +308,7 @@ func TestToolResume_UpdateFailureBeforeStreaming(t *testing.T) {
 				}
 
 				rec := httptest.NewRecorder()
-				ChatCompletions(&reasoningTestClient{}, registry, silentLogger()).ServeHTTP(rec, reasoningTestRequest(t, payload))
+				ChatCompletions(&reasoningTestClient{}, registry, silentLogger(), Options{}).ServeHTTP(rec, reasoningTestRequest(t, payload))
 				if rec.Code != http.StatusInternalServerError || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
 					t.Fatalf("update failure must precede SSE: status=%d type=%q body=%s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
 				}
@@ -345,7 +345,7 @@ func TestToolResume_DiscoveredToolEmittedAndReparked(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			request := reasoningTestRequest(t, payload).WithContext(ctx)
-			ChatCompletions(&reasoningTestClient{}, registry, silentLogger()).ServeHTTP(rec, request)
+			ChatCompletions(&reasoningTestClient{}, registry, silentLogger(), Options{}).ServeHTTP(rec, request)
 			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"name":"clipboard__copy"`) || !strings.Contains(rec.Body.String(), `"finish_reason":"tool_calls"`) {
 				t.Fatalf("expected structured discovered call: status=%d body=%s", rec.Code, rec.Body.String())
 			}
@@ -431,7 +431,7 @@ func TestToolResume_BuiltinNameOverrides(t *testing.T) {
 				rec := httptest.NewRecorder()
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				ChatCompletions(&reasoningTestClient{}, registry, silentLogger()).ServeHTTP(rec, reasoningTestRequest(t, payload).WithContext(ctx))
+				ChatCompletions(&reasoningTestClient{}, registry, silentLogger(), Options{}).ServeHTTP(rec, reasoningTestRequest(t, payload).WithContext(ctx))
 				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"name":"`+name+`"`) || !strings.Contains(rec.Body.String(), `"finish_reason":"tool_calls"`) {
 					t.Fatalf("updated caller tool must remain external with its original name: status=%d body=%s", rec.Code, rec.Body.String())
 				}

@@ -72,7 +72,7 @@ func completionFailureRequest(t *testing.T, mode, phase string, streaming bool) 
 	req := reasoningTestRequest(t, payload).WithContext(ctx)
 	go func() {
 		defer close(done)
-		ChatCompletions(&completionEventClient{session: session, stallCreate: mode == "stall-create"}, registry, silentLogger()).ServeHTTP(rec, req)
+		ChatCompletions(&completionEventClient{session: session, stallCreate: mode == "stall-create"}, registry, silentLogger(), Options{}).ServeHTTP(rec, req)
 	}()
 	select {
 	case <-done:

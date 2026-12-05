@@ -10,12 +10,15 @@ import (
 
 	copilot "github.com/github/copilot-sdk/go"
 
+	wrapper "github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/metrics"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/oai"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/observe"
 )
 
-const completionTimeout = 5 * time.Minute
+// defaultCompletionTimeout is the total budget of one request when none is
+// configured.
+const defaultCompletionTimeout = 5 * time.Minute
 
 type completionState struct {
 	done chan struct{}
@@ -90,7 +93,7 @@ func (s *completionState) failResponse(ctx context.Context, w http.ResponseWrite
 func detachedCompletionContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		deadline = time.Now().Add(completionTimeout)
+		deadline = time.Now().Add(defaultCompletionTimeout)
 	}
 	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
 }
@@ -122,5 +125,38 @@ func writeCompletionError(ctx context.Context, w http.ResponseWriter, sse *oai.S
 	}
 	if err := sse.WriteDone(); err != nil {
 		logger.Warn("failed to terminate SSE error response", "error", err)
+	}
+}
+
+// usageOf converts the usage Copilot reported for this request; nil when none
+// was reported.
+func usageOf(t *wrapper.UsageTracker) *oai.Usage {
+	u, ok := t.Usage()
+	if !ok {
+		return nil
+	}
+	return &oai.Usage{
+		PromptTokens:            u.InputTokens,
+		CompletionTokens:        u.OutputTokens,
+		TotalTokens:             u.InputTokens + u.OutputTokens,
+		PromptTokensDetails:     &oai.PromptTokensDetails{CachedTokens: u.CacheReadTokens},
+		CompletionTokensDetails: &oai.CompletionTokensDetails{ReasoningTokens: u.ReasoningTokens},
+	}
+}
+
+// usageChunk returns the final stream chunk requested by
+// stream_options.include_usage: empty choices plus the request's usage. It is
+// nil when usage was not requested or Copilot reported none.
+func usageChunk(req *oai.ChatCompletionRequest, id string, created int64, t *wrapper.UsageTracker) *oai.ChatCompletionChunk {
+	if req.StreamOptions == nil || !req.StreamOptions.IncludeUsage {
+		return nil
+	}
+	usage := usageOf(t)
+	if usage == nil {
+		return nil
+	}
+	return &oai.ChatCompletionChunk{
+		ID: id, Object: "chat.completion.chunk", Created: created, Model: req.Model,
+		Choices: []oai.Choice{}, Usage: usage,
 	}
 }

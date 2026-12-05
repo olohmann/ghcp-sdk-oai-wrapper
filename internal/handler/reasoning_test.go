@@ -117,7 +117,7 @@ func TestChatCompletions_ReasoningEffortForwarding(t *testing.T) {
 				payload["tools"] = reasoningTestTools()
 			}
 			rec := httptest.NewRecorder()
-			ChatCompletions(client, nil, silentLogger()).ServeHTTP(rec, reasoningTestRequest(t, payload))
+			ChatCompletions(client, nil, silentLogger(), Options{}).ServeHTTP(rec, reasoningTestRequest(t, payload))
 			if client.createCalls != 1 {
 				t.Fatalf("session creation calls = %d: %s", client.createCalls, rec.Body.String())
 			}
@@ -169,7 +169,7 @@ func TestChatCompletions_ReasoningEffortErrors(t *testing.T) {
 					"stream":           streaming,
 				}
 				rec := httptest.NewRecorder()
-				ChatCompletions(client, nil, silentLogger()).ServeHTTP(rec, reasoningTestRequest(t, payload))
+				ChatCompletions(client, nil, silentLogger(), Options{}).ServeHTTP(rec, reasoningTestRequest(t, payload))
 				if rec.Code != tt.wantStatus {
 					t.Fatalf("status = %d, want %d: %s", rec.Code, tt.wantStatus, rec.Body.String())
 				}
@@ -215,7 +215,7 @@ func TestChatCompletions_ReasoningEffortResumeMismatch(t *testing.T) {
 				"stream":           streaming,
 			}
 			rec := httptest.NewRecorder()
-			ChatCompletions(client, registry, silentLogger()).ServeHTTP(rec, reasoningTestRequest(t, payload))
+			ChatCompletions(client, registry, silentLogger(), Options{}).ServeHTTP(rec, reasoningTestRequest(t, payload))
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 			}

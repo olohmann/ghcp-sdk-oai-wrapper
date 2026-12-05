@@ -123,6 +123,8 @@ Use `GET /v1/models` to list the model IDs available to your Copilot account.
 | `LOG_LEVEL` | | `info` | `debug`, `info`, `warn`, or `error` |
 | `TOOL_SESSION_TTL` | | `10m` | How long a parked tool session waits for the client's tool results |
 | `TOOL_SESSION_MAX_PARKED` | | `256` | Maximum number of concurrently parked tool sessions; the oldest is evicted first |
+| `COMPLETION_TIMEOUT` | | `5m` | Total budget of one chat request, from session setup to the last byte (both modes) |
+| `SSE_KEEPALIVE_INTERVAL` | | `15s` | Silence before an OpenAI stream gets a `: keepalive` comment; `0` disables |
 | `ADMIN_ADDR` | | *(disabled)* | Loopback `host:port` for the [admin API](docs/admin-api.md) (`127.0.0.1:0` picks a free port) |
 | `ADMIN_TOKEN` | | *(empty)* | Bearer token for the admin API; required together with `ADMIN_ADDR` |
 
@@ -150,6 +152,12 @@ Copilot runtime.
 
 Set `"stream": true` to receive OpenAI `chat.completion.chunk` events over SSE, terminated by
 `data: [DONE]`.
+
+- With `"stream_options": {"include_usage": true}`, a final chunk with empty `choices` carries
+  the request's `usage` before `[DONE]`.
+- While the model is silent (for example, during long reasoning), the stream receives
+  `: keepalive` SSE comments, which SSE clients ignore. They keep proxies and idle-connection
+  timers from closing the stream. See `SSE_KEEPALIVE_INTERVAL`.
 
 ```bash
 curl -N http://localhost:8080/v1/chat/completions \
@@ -253,13 +261,30 @@ Values are never inferred from model names or vendor defaults.
 <details>
 <summary><b>🧯 Completion failures and timeouts</b></summary>
 
-- Each chat request has a **five-minute budget**. It covers session setup and tool-result RPCs.
+- Each chat request has a total budget, five minutes by default (`COMPLETION_TIMEOUT`). It
+  covers session setup and tool-result RPCs, in both OpenAI and Ollama mode.
 - Copilot session errors are returned explicitly; they are never reported as empty
   "successful" answers.
 - Non-streaming responses preserve upstream HTTP status, provider error type, and provider
   error code when they are available. Otherwise the status is 500. A timeout returns **504**.
 - After SSE has started, failures are sent as an OpenAI `error` event followed by `[DONE]`,
   without a `finish_reason`.
+- In Ollama mode, failures before any output use the HTTP status; after streaming has started,
+  the stream ends with an `{"error": "..."}` line and no `"done": true`.
+
+</details>
+
+<details>
+<summary><b>🧮 Token usage</b></summary>
+
+Responses report the token usage Copilot reports for the request, summed over its model calls:
+
+- OpenAI: `usage` with `prompt_tokens`, `completion_tokens`, `total_tokens`,
+  `prompt_tokens_details.cached_tokens` and `completion_tokens_details.reasoning_tokens`.
+  Streams include it only when `stream_options.include_usage` is set.
+- Ollama: `prompt_eval_count` and `eval_count` on the final response.
+
+Counts include Copilot's own system prompt. Usage is omitted when Copilot reports none.
 
 </details>
 

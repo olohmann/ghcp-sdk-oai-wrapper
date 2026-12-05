@@ -28,7 +28,7 @@ func observedResume(t *testing.T, mode string, streaming bool) observe.Record {
 	}
 	rec := observe.NewRecorder(10)
 	h := observe.Middleware(rec, map[string]string{"/v1/chat/completions": "openai"})(
-		ChatCompletions(&reasoningTestClient{}, registry, silentLogger()))
+		ChatCompletions(&reasoningTestClient{}, registry, silentLogger(), Options{}))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req := reasoningTestRequest(t, payload).WithContext(ctx)

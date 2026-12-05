@@ -45,6 +45,8 @@ func handleToolResumeNonStreaming(ctx context.Context, w http.ResponseWriter, re
 	}()
 	observe.From(ctx).MarkToolResume()
 	defer observe.WatchSession(observe.From(ctx), session)()
+	usage, stopUsage := wrapper.TrackUsage(session)
+	defer stopUsage()
 
 	if err := updateToolDeclarations(ctx, session, req); err != nil {
 		logger.Error("failed to update session tools", "error", err)
@@ -116,7 +118,7 @@ func handleToolResumeNonStreaming(ctx context.Context, w http.ResponseWriter, re
 		reparked = true
 		logger.Info("tool calls emitted; session re-parked (multi-step)", "count", len(calls), "token", token)
 		metrics.RecordCompletion(req.Model, false, "success", time.Since(start))
-		oai.WriteJSON(w, http.StatusOK, toolCallsResponse(req, calls))
+		oai.WriteJSON(w, http.StatusOK, toolCallsResponse(req, calls, usageOf(usage)))
 
 	case <-state.done:
 		if state.failResponse(ctx, w, nil, req, start, logger) {
@@ -126,7 +128,7 @@ func handleToolResumeNonStreaming(ctx context.Context, w http.ResponseWriter, re
 		text := finalText
 		mu.Unlock()
 		metrics.RecordCompletion(req.Model, false, "success", time.Since(start))
-		oai.WriteJSON(w, http.StatusOK, stopResponse(req, text))
+		oai.WriteJSON(w, http.StatusOK, stopResponse(req, text, usageOf(usage)))
 
 	case <-ctx.Done():
 		state.failResponse(ctx, w, nil, req, start, logger)
@@ -136,7 +138,7 @@ func handleToolResumeNonStreaming(ctx context.Context, w http.ResponseWriter, re
 // handleToolResumeStreaming is the streaming counterpart of
 // handleToolResumeNonStreaming. The parked-session lookup happens BEFORE the SSE
 // response is committed so a missing/expired session can still return HTTP 409.
-func handleToolResumeStreaming(ctx context.Context, w http.ResponseWriter, registry *ToolSessionRegistry, req *oai.ChatCompletionRequest, logger *slog.Logger) {
+func handleToolResumeStreaming(ctx context.Context, w http.ResponseWriter, registry *ToolSessionRegistry, req *oai.ChatCompletionRequest, keepAlive time.Duration, logger *slog.Logger) {
 	start := time.Now()
 	logger.Info("chat completion tool-resume request",
 		"model", req.Model,
@@ -161,6 +163,8 @@ func handleToolResumeStreaming(ctx context.Context, w http.ResponseWriter, regis
 	}()
 	observe.From(ctx).MarkToolResume()
 	defer observe.WatchSession(observe.From(ctx), session)()
+	usage, stopUsage := wrapper.TrackUsage(session)
+	defer stopUsage()
 
 	if err := updateToolDeclarations(ctx, session, req); err != nil {
 		logger.Error("failed to update session tools", "error", err)
@@ -176,6 +180,7 @@ func handleToolResumeStreaming(ctx context.Context, w http.ResponseWriter, regis
 		return
 	}
 	defer sse.Close()
+	sse.StartKeepAlive(keepAlive)
 
 	completionID := oai.NewCompletionID()
 	created := oai.NowUnix()
@@ -271,6 +276,9 @@ func handleToolResumeStreaming(ctx context.Context, w http.ResponseWriter, regis
 		registry.store(token, session, pending, parked.reasoningEffort)
 		reparked = true
 		streamToolCalls(send, completionID, created, req.Model, calls)
+		if chunk := usageChunk(req, completionID, created, usage); chunk != nil {
+			send(*chunk)
+		}
 		finish()
 		logger.Info("tool calls emitted; session re-parked (multi-step)", "count", len(calls), "token", token)
 		metrics.RecordCompletion(req.Model, true, "success", time.Since(start))
@@ -283,6 +291,9 @@ func handleToolResumeStreaming(ctx context.Context, w http.ResponseWriter, regis
 			ID: completionID, Object: "chat.completion.chunk", Created: created, Model: req.Model,
 			Choices: []oai.Choice{{Index: 0, Delta: &oai.DeltaMessage{}, FinishReason: oai.StringPtr("stop")}},
 		})
+		if chunk := usageChunk(req, completionID, created, usage); chunk != nil {
+			send(*chunk)
+		}
 		finish()
 		metrics.RecordCompletion(req.Model, true, "success", time.Since(start))
 

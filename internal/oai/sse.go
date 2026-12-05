@@ -5,14 +5,17 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // SSEWriter writes Server-Sent Events to an http.ResponseWriter.
 type SSEWriter struct {
-	w       http.ResponseWriter
-	flusher http.Flusher
-	mu      sync.Mutex
-	done    bool
+	w         http.ResponseWriter
+	flusher   http.Flusher
+	mu        sync.Mutex
+	done      bool
+	lastWrite time.Time
+	stop      chan struct{}
 }
 
 // NewSSEWriter creates a new SSE writer and sets appropriate headers.
@@ -30,7 +33,59 @@ func NewSSEWriter(w http.ResponseWriter) (*SSEWriter, error) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	return &SSEWriter{w: w, flusher: flusher}, nil
+	return &SSEWriter{w: w, flusher: flusher, lastWrite: time.Now(), stop: make(chan struct{})}, nil
+}
+
+// StartKeepAlive writes an SSE comment line whenever the stream has been
+// silent for interval, until the stream completes or is closed. Comment lines
+// are ignored by SSE parsers; they keep proxies and idle-connection timers
+// from dropping a stream while the model is still thinking. A non-positive
+// interval disables keepalives.
+func (s *SSEWriter) StartKeepAlive(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(max(interval/2, time.Millisecond))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.stop:
+				return
+			case <-ticker.C:
+				if !s.keepAlive(interval) {
+					return
+				}
+			}
+		}
+	}()
+}
+
+// keepAlive writes a comment if the stream has been idle for interval. It
+// reports whether the stream is still writable.
+func (s *SSEWriter) keepAlive(interval time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return false
+	}
+	if time.Since(s.lastWrite) < interval {
+		return true
+	}
+	if _, err := fmt.Fprint(s.w, ": keepalive\n\n"); err != nil {
+		return false
+	}
+	s.flusher.Flush()
+	s.lastWrite = time.Now()
+	return true
+}
+
+// finishLocked marks the stream done and stops keepalives. Caller holds s.mu.
+func (s *SSEWriter) finishLocked() {
+	if !s.done {
+		s.done = true
+		close(s.stop)
+	}
 }
 
 // WriteEvent writes a single SSE data event with JSON payload.
@@ -51,6 +106,7 @@ func (s *SSEWriter) WriteEvent(v any) error {
 	}
 
 	s.flusher.Flush()
+	s.lastWrite = time.Now()
 	return nil
 }
 
@@ -61,7 +117,7 @@ func (s *SSEWriter) WriteDone() error {
 	if s.done {
 		return nil
 	}
-	s.done = true
+	s.finishLocked()
 	_, err := fmt.Fprint(s.w, "data: [DONE]\n\n")
 	if err != nil {
 		return fmt.Errorf("write SSE done: %w", err)
@@ -77,7 +133,7 @@ func (s *SSEWriter) WriteDone() error {
 func (s *SSEWriter) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.done = true
+	s.finishLocked()
 }
 
 // WriteError writes an error as a JSON response (non-SSE).

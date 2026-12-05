@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/oai"
 )
@@ -163,5 +164,40 @@ func TestSSEWriterClose(t *testing.T) {
 	sse.Close()
 	if got := rec.Body.String(); got != before || strings.Contains(got, "late") || strings.Contains(got, "[DONE]") {
 		t.Fatalf("bytes written after Close: %q", got)
+	}
+}
+
+func TestSSEWriterKeepAlive(t *testing.T) {
+	rec := httptest.NewRecorder()
+	sse, err := oai.NewSSEWriter(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sse.StartKeepAlive(20 * time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
+	if err := sse.WriteDone(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	body := rec.Body.String()
+	if !strings.Contains(body, ": keepalive\n\n") {
+		t.Fatalf("no keepalive comment on a silent stream: %q", body)
+	}
+	if !strings.HasSuffix(body, "data: [DONE]\n\n") {
+		t.Fatalf("keepalive written after the stream completed: %q", body)
+	}
+}
+
+func TestSSEWriterKeepAliveDisabled(t *testing.T) {
+	rec := httptest.NewRecorder()
+	sse, err := oai.NewSSEWriter(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sse.StartKeepAlive(0)
+	time.Sleep(30 * time.Millisecond)
+	sse.Close()
+	if body := rec.Body.String(); strings.Contains(body, "keepalive") {
+		t.Fatalf("keepalive written while disabled: %q", body)
 	}
 }
