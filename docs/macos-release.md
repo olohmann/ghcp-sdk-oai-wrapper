@@ -13,8 +13,15 @@ these assets to that release:
 | `appcast.xml` | Sparkle feed with the EdDSA signature, served from `releases/latest/download/appcast.xml` |
 
 The app's `SUFeedURL` is `https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/latest/download/appcast.xml`.
-That URL always points at the **latest** release, so run `release.sh` for every tag. A tag without the macOS
-assets breaks the feed until a release that has them becomes the latest again.
+That URL always points at the **latest** release, so run `release.sh` for every stable tag. A stable tag
+without the macOS assets breaks the feed until a release that has them becomes the latest again.
+
+**Pre-releases** (`vX.Y.Z-beta.N`, any version with a `-`) never become the latest release: the workflow
+publishes them as GitHub pre-releases, and `release.sh` uploads only the zip and the versioned DMG (with its
+`.sha256`), without `appcast.xml` or a Homebrew cask update. Stable users are never offered them. Testers
+install the DMG by hand; the next stable release reaches them through the normal feed, because its build
+number is higher. Docker pre-release images get only their exact version tag, and Helm skips pre-release
+charts unless `--devel` or `--version` is given.
 
 ## One-time setup
 

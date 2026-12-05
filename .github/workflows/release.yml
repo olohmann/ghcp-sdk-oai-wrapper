@@ -277,6 +277,11 @@ jobs:
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
           generate_release_notes: true
+          # Pre-release tags (vX.Y.Z-beta.N) never become the latest release:
+          # the app's update feed and the /releases/latest download links
+          # keep serving the stable version.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           files: |
             dist/*.tar.gz
             dist/checksums.txt

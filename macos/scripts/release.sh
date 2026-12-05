@@ -68,6 +68,10 @@ done
 version="${positional[0]#v}"
 
 tag="v$version"
+# Pre-releases (X.Y.Z-beta.N) ship the DMG and zip only: no appcast and no
+# cask update, so stable users are never offered them.
+prerelease=0
+[[ "$version" == *-* ]] && prerelease=1
 build_dir="$mac_root/build"
 work_dir="$build_dir/.release-work-$version"
 app="$build_dir/$APP_NAME.app"
@@ -121,6 +125,7 @@ step "Preconditions"
 
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "not a semantic version: $version"
 ((dry_run)) && log "DRY RUN: throwaway Sparkle key; no notarization, uploads, or tap push"
+((prerelease)) && log "PRE-RELEASE: uploads the DMG and zip only; no appcast, no Homebrew cask update"
 
 need git ditto hdiutil codesign shasum plutil xmllint xcodegen xcodebuild ruby awk
 ((dry_run)) && need swift
@@ -307,7 +312,7 @@ log "EdDSA signature verified ($zip_length bytes)"
 previous_items=""
 if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
     previous_dir="$work_dir/previous"
-    for release_tag in $(gh release list --repo "$RELEASE_REPO" --limit 30 --exclude-drafts \
+    for release_tag in $(gh release list --repo "$RELEASE_REPO" --limit 30 --exclude-drafts --exclude-pre-releases \
         --json tagName --jq '.[].tagName' 2>/dev/null); do
         rm -rf "$previous_dir"
         if gh release download "$release_tag" --repo "$RELEASE_REPO" --pattern appcast.xml \
@@ -367,9 +372,12 @@ dmg_sha="$(awk '{ print $1; exit }' "$dmg.sha256")"
 "$mac_root/scripts/update-cask.sh" "$version" "$dmg_sha" --render "$cask_out"
 
 assets=("$zip" "$dmg" "$dmg.sha256" "$dmg_alias" "$appcast")
+((prerelease)) && assets=("$zip" "$dmg" "$dmg.sha256")
 if ((dry_run)); then
     log "[dry-run] skip: gh release upload $tag $(for a in "${assets[@]}"; do printf '%s ' "$(basename "$a")"; done)--clobber"
-    if command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+    if ((prerelease)); then
+        log "[dry-run] skip: Homebrew cask (pre-release)"
+    elif command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
         "$mac_root/scripts/update-cask.sh" "$version" "$dmg_sha" --dry-run ||
             warn "could not preview the tap change"
     else
@@ -378,10 +386,14 @@ if ((dry_run)); then
 else
     gh release upload "$tag" "${assets[@]}" --repo "$RELEASE_REPO" --clobber
     log "Uploaded $((${#assets[@]})) assets to $tag"
-    latest_tag="$(gh release view --repo "$RELEASE_REPO" --json tagName --jq .tagName 2>/dev/null || true)"
-    [[ "$latest_tag" == "$tag" ]] ||
-        warn "the latest release is ${latest_tag:-unknown}, not $tag; the feed URL serves that release's appcast"
-    "$mac_root/scripts/update-cask.sh" "$version" "$dmg_sha"
+    if ((prerelease)); then
+        log "Pre-release: appcast and Homebrew cask left unchanged"
+    else
+        latest_tag="$(gh release view --repo "$RELEASE_REPO" --json tagName --jq .tagName 2>/dev/null || true)"
+        [[ "$latest_tag" == "$tag" ]] ||
+            warn "the latest release is ${latest_tag:-unknown}, not $tag; the feed URL serves that release's appcast"
+        "$mac_root/scripts/update-cask.sh" "$version" "$dmg_sha"
+    fi
 fi
 
 # --------------------------------------------------------------------------
@@ -400,6 +412,9 @@ Appcast:   $appcast
 Cask:      $cask_out
 
 Release:   $release_url
-Download:  https://github.com/$RELEASE_REPO/releases/latest/download/$(basename "$dmg_alias")
-Feed:      $FEED_URL
 EOF
+if ((prerelease)); then
+    echo "Download:  https://github.com/$RELEASE_REPO/releases/download/$tag/$(basename "$dmg") (pre-release; not in the feed)" >&2
+else
+    printf 'Download:  %s\nFeed:      %s\n' "https://github.com/$RELEASE_REPO/releases/latest/download/$(basename "$dmg_alias")" "$FEED_URL" >&2
+fi
