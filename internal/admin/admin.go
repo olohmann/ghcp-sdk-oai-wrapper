@@ -29,7 +29,6 @@ const (
 // Deps are the server facts and sources the admin API reports.
 type Deps struct {
 	Version    string
-	Mode       string
 	ListenAddr string
 	StartedAt  time.Time
 	Recorder   *observe.Recorder
@@ -84,7 +83,6 @@ type ModelInfo struct {
 // Status is the GET /admin/v1/status response.
 type Status struct {
 	Version        string         `json:"version"`
-	Mode           string         `json:"mode"`
 	ListenAddr     string         `json:"listen_addr"`
 	PID            int            `json:"pid"`
 	StartedAt      time.Time      `json:"started_at"`
@@ -174,7 +172,7 @@ func Handler(token string, d Deps) http.Handler {
 
 func (d Deps) status(ctx context.Context, refresh bool) Status {
 	s := Status{
-		Version: d.Version, Mode: d.Mode, ListenAddr: d.ListenAddr, PID: os.Getpid(),
+		Version: d.Version, ListenAddr: d.ListenAddr, PID: os.Getpid(),
 		StartedAt: d.StartedAt, UptimeSeconds: int64(time.Since(d.StartedAt).Seconds()),
 		InFlight: d.Recorder.Stats().InFlight,
 	}

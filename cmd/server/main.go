@@ -43,15 +43,14 @@ func main() {
 	}
 
 	// Parse CLI flags.
-	var flagHost, flagPort, flagMode, flagDefaultModel string
+	var flagHost, flagPort, flagDefaultModel string
 	flag.StringVar(&flagHost, "host", "", "HTTP listen host; empty binds all interfaces (overrides HOST env var)")
 	flag.StringVar(&flagPort, "port", "", "HTTP listen port (overrides PORT env var)")
-	flag.StringVar(&flagMode, "mode", "", "Deprecated and ignored: all APIs are always served")
 	flag.StringVar(&flagDefaultModel, "default-model", "", "Model used when a request omits one (overrides DEFAULT_MODEL env var)")
 	flag.Parse()
 
 	cfg := config.Load()
-	cfg.ApplyFlags(flagHost, flagPort, flagMode, flagDefaultModel)
+	cfg.ApplyFlags(flagHost, flagPort, flagDefaultModel)
 
 	logLevel := slog.LevelInfo
 	switch cfg.LogLevel {
@@ -64,9 +63,6 @@ func main() {
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	logger.Info("ghcp-sdk-oai-wrapper", "version", version)
-	if cfg.Mode != "" {
-		logger.Warn("MODE/--mode is deprecated and ignored: the OpenAI and Ollama APIs are both served", "mode", cfg.Mode)
-	}
 	startedAt := time.Now()
 
 	adminEnabled := cfg.AdminAddr != "" || cfg.AdminToken != ""
@@ -134,7 +130,7 @@ func main() {
 		client.StartHealthMonitor(healthCtx, time.Minute)
 		adminSrv = &http.Server{
 			Handler: admin.Handler(cfg.AdminToken, admin.Deps{
-				Version: version, Mode: "all", ListenAddr: listener.Addr().String(), StartedAt: startedAt,
+				Version: version, ListenAddr: listener.Addr().String(), StartedAt: startedAt,
 				Recorder: recorder, Health: client.Health, Catalog: client, Logger: logger,
 			}),
 			ReadHeaderTimeout: 10 * time.Second,

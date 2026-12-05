@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// healthURL returns the local endpoint that indicates readiness for mode.
+// healthURL returns the local health endpoint.
 // Wildcard and empty hosts are probed via the IPv4 loopback address.
 func healthURL(host, port string) string {
 	path := "/healthz"

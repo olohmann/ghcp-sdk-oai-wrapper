@@ -25,7 +25,7 @@ go test -tags e2e -v -run TestChatCompletions_Streaming -timeout 10m ./test/e2e/
 ./server --default-model gpt-6-luna  # Model used when a request omits one (default claude-haiku-5.5)
 ```
 
-CLI flags override their corresponding environment variables (`HOST`, `PORT`, `DEFAULT_MODEL`). `MODE`/`--mode` are deprecated: accepted, ignored, logged.
+CLI flags override their corresponding environment variables (`HOST`, `PORT`, `DEFAULT_MODEL`). There is no `--mode`/`MODE` (removed in 2.0): every API is always served.
 
 ## Architecture
 

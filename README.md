@@ -2,18 +2,20 @@
 
 # 🛰️ ghcp-sdk-oai-wrapper
 
-**Use GitHub Copilot models from any OpenAI- or Ollama-compatible client.**
+**Use GitHub Copilot models from any OpenAI-, Anthropic- or Ollama-compatible client, including Claude Code and Codex.**
 
 On a Mac? Get the **[Copilot Model Bridge menu bar app](#-copilot-model-bridge-for-macos)**. 🍏
 
-A small, stateless Go server that turns GitHub Copilot's model API into a drop-in
-`/v1/chat/completions` (or Ollama `/api/chat`) endpoint, with streaming, tool calling,
-vision, reasoning effort, and file attachments.
+A small, stateless Go server that turns GitHub Copilot's model API into drop-in
+`/v1/chat/completions`, `/v1/responses`, `/v1/messages` and Ollama `/api/chat` endpoints, with
+streaming, tool calling, vision, reasoning, structured output, and file attachments.
 
-> **Branch `feature/direct-http`:** this version calls Copilot's model API over HTTP instead
-> of driving the [Copilot SDK](https://github.com/github/copilot-sdk) and CLI. It uses
-> Copilot service endpoints that are not a documented public API: they can change without
-> notice, and GitHub may treat unusual automated use as abuse. `main` keeps the SDK route.
+> **2.0 beta (branch `feature/direct-http`):** released as the pre-release
+> [v2.0.0-beta.1](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/tag/v2.0.0-beta.1). This version calls Copilot's model API over HTTP instead of
+> driving the [Copilot SDK](https://github.com/github/copilot-sdk) and CLI. It uses Copilot
+> service endpoints that are not a documented public API: they can change without notice, and
+> GitHub may treat unusual automated use as abuse. The stable 1.x line (`main`, Docker `latest`,
+> the Homebrew cask) keeps the SDK route. See the release notes for breaking changes.
 
 [![CI](https://github.com/olohmann/ghcp-sdk-oai-wrapper/actions/workflows/ci.yml/badge.svg)](https://github.com/olohmann/ghcp-sdk-oai-wrapper/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/olohmann/ghcp-sdk-oai-wrapper?sort=semver)](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/latest)
@@ -71,8 +73,10 @@ OpenAI SDK · Raycast · LangChain · curl     Codex     Claude Code     Ollama 
 docker run --rm -p 8080:8080 \
   -e GITHUB_TOKEN=gho_your_github_token \
   -e API_KEY=my-secret \
-  ghcr.io/olohmann/ghcp-sdk-oai-wrapper:latest
+  ghcr.io/olohmann/ghcp-sdk-oai-wrapper:2.0.0-beta.1
 ```
+
+The `latest` tag is the stable 1.x release, which still uses the Copilot CLI.
 
 The account needs an active **GitHub Copilot subscription**. `GITHUB_TOKEN` is sent to
 Copilot as-is, the way the Copilot CLI uses it: an OAuth token such as the one from
@@ -135,14 +139,14 @@ call `GET /v1/models`. Ollama clients use the same server: `OLLAMA_HOST=http://l
 | `ADMIN_ADDR` | | *(disabled)* | Loopback `host:port` for the [admin API](docs/admin-api.md) (`127.0.0.1:0` picks a free port) |
 | `ADMIN_TOKEN` | | *(empty)* | Bearer token for the admin API; required together with `ADMIN_ADDR` |
 
-Flags override environment variables. `MODE` and `--mode` from earlier versions are ignored
-with a warning: every API is always served. Additional commands:
+Flags override environment variables. Every API is always served; the `MODE` variable and
+`--mode` flag of 1.x are gone (`--mode` is now an unknown flag). Additional commands:
 
 - `--version` prints the version.
 - `--healthcheck` probes the local health endpoint and exits with `0` when healthy.
 
-If the listen address is already in use, the server exits with status `3` before it starts the
-Copilot runtime.
+If the listen address is already in use, the server exits with status `3` before it contacts
+Copilot.
 
 ## 📖 API guide
 
@@ -409,13 +413,26 @@ curl -s localhost:8080/v1/models?all=true -H "Authorization: Bearer my-secret" \
     <img src="docs/images/activity-requests-light.png" width="520" alt="Activity window listing requests with client, model, duration, time to first token, tools and tokens">
   </picture>
 </p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/models-dark.png">
+    <img src="docs/images/models-light.png" width="720" alt="Models window listing every Copilot model with vendor, status, context and output limits, capabilities, reasoning levels and a New badge">
+  </picture>
+</p>
+
+**2.0 beta:** download `CopilotModelBridge-2.0.0-beta.1-arm64.dmg` from the
+[v2.0.0-beta.1 pre-release](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/tag/v2.0.0-beta.1) and replace the installed app; you also need the
+GitHub CLI (`brew install gh`). The beta is not offered through in-app updates or Homebrew; the
+final 2.0.0 reaches beta users through the normal update feed.
+
+The stable 1.x release installs with Homebrew or from the [latest release](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/latest):
 
 ```bash
 brew trust olohmann/tap          # one-time: trust the third-party tap
 brew install --cask olohmann/tap/copilot-model-bridge
 ```
 
-Or grab the signed, notarized DMG from the [latest release](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/latest). It needs macOS 27+ on Apple silicon. More at **[copilot-model-bridge.lohmann.io](https://copilot-model-bridge.lohmann.io/)**.
+It needs macOS 27+ on Apple silicon. More at **[copilot-model-bridge.lohmann.io](https://copilot-model-bridge.lohmann.io/)**.
 
 - ⚡ **Live activity:** client, model, latency, time to first token, tool calls, tokens and errors for every request, with per-model p50/p95 latency.
 - 🔐 **Local and private:** listens on `127.0.0.1` only, uses your own `gh` login (the token is never stored by the app), and keeps metadata only in memory. Prompts and responses are never recorded.
@@ -435,7 +452,7 @@ Add it to `~/.config/raycast/ai/providers.yaml`:
 ```yaml
 providers:
   - id: ghcp
-    name: GitHub Copilot SDK
+    name: GitHub Copilot
     base_url: https://copilot.example.com/v1
     api_keys:
       ghcp: GHCP_WRAPPER_KEY        # only if API_KEY is set
@@ -485,7 +502,7 @@ VERSION=1.2.3 make docker-build
 ```bash
 helm install copilot-proxy \
   oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper/charts/ghcp-sdk-oai-wrapper \
-  --version 1.0.0 \
+  --version 2.0.0-beta.1 \
   --set secrets.githubToken=gho_... \
   --set secrets.apiKey=my-secret
 ```
@@ -496,7 +513,7 @@ Use an externally managed secret with the keys `GITHUB_TOKEN` and, optionally, `
 kubectl create secret generic copilot-proxy-secret \
   --from-literal=GITHUB_TOKEN=gho_... --from-literal=API_KEY=my-secret
 helm install copilot-proxy oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper/charts/ghcp-sdk-oai-wrapper \
-  --version 1.0.0 --set secrets.existingSecret=copilot-proxy-secret
+  --version 2.0.0-beta.1 --set secrets.existingSecret=copilot-proxy-secret
 ```
 
 | Value | Default | Description |
@@ -509,7 +526,8 @@ helm install copilot-proxy oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper/charts/gh
 | `metrics.serviceMonitor.enabled` | `false` | Create a Prometheus Operator ServiceMonitor |
 | `autoscaling.enabled` | `false` | Enable the HorizontalPodAutoscaler |
 
-The chart is also available in the repository at `charts/ghcp-sdk-oai-wrapper/`.
+The chart is also available in the repository at `charts/ghcp-sdk-oai-wrapper/`. Helm skips
+pre-release charts unless you pass `--version` (as above) or `--devel`.
 
 ## 🔭 Operations
 
@@ -575,9 +593,9 @@ as one streaming HTTP request; buffered responses are assembled from the stream.
 cosign verify \
   --certificate-identity-regexp "https://github.com/olohmann/ghcp-sdk-oai-wrapper/" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  ghcr.io/olohmann/ghcp-sdk-oai-wrapper:1.0.0
+  ghcr.io/olohmann/ghcp-sdk-oai-wrapper:2.0.0-beta.1
 
-gh attestation verify oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper:1.0.0 --owner olohmann
+gh attestation verify oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper:2.0.0-beta.1 --owner olohmann
 ```
 
 ## 🧑‍💻 Development
@@ -597,6 +615,8 @@ cmd/server/              Entrypoint, flags, health-check subcommand
 internal/config/         Environment and flag configuration
 internal/copilot/        Copilot HTTP client: auth, catalog, chat/Responses/Messages routing
 internal/handler/        OpenAI handlers: chat, models, health
+internal/native/         Responses and Messages relays for Codex and Claude Code
+internal/discovery/      /models page and OpenAPI description
 internal/oai/            OpenAI types and SSE writer
 internal/ollama/         Self-contained Ollama API: types, NDJSON, handlers
 internal/middleware/     Bearer-token auth
@@ -610,7 +630,7 @@ charts/                  Helm chart
 
 ### CI and releases
 
-- **CI** (`ci.yml`) runs on pushes and pull requests.
+- **CI** (`ci.yml`) runs on pushes to `main` and on pull requests.
   - Go build, tests, vet, and `govulncheck`
   - Commit-identity checks
   - Helm lint
@@ -621,11 +641,15 @@ charts/                  Helm chart
   - Validate the build.
   - Build the binaries (linux/darwin × amd64/arm64), Docker image, and Helm chart.
   - Publish them as a GitHub Release with checksums.
-  - All artifacts share the tag's version. Docker tags are `1.2.3`, `1.2`, `1`, and
+  - All artifacts share the tag's version. Docker tags are `1.2.3`, `1.2`, `1`, `latest`, and
     `sha-<commit>`.
   - The macOS app is signed and notarized locally. After the release is published, run
     `macos/scripts/release.sh 1.2.3` to attach the DMG, the Sparkle update, and `appcast.xml`,
     and to update the Homebrew cask. See [docs/macos-release.md](docs/macos-release.md).
+- **Pre-releases** use a tag with a suffix, such as `v2.0.0-beta.2`. They are published as
+  GitHub pre-releases and never become the latest release. Docker gets only the exact version
+  tag (plus `sha-<commit>`), and `release.sh` attaches only the DMG and zip, with no appcast and
+  no cask update. Stable users are never offered them.
 
 ## 📄 License
 

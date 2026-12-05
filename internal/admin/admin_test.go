@@ -22,7 +22,7 @@ func testServer(t *testing.T) (*httptest.Server, *observe.Recorder) {
 	t.Helper()
 	rec := observe.NewRecorder(10)
 	h := Handler(testToken, Deps{
-		Version: "1.2.3", Mode: "openai", ListenAddr: "127.0.0.1:8080",
+		Version: "1.2.3", ListenAddr: "127.0.0.1:8080",
 		StartedAt: time.Now().Add(-time.Minute), Recorder: rec,
 		Health: func(_ context.Context, refresh bool) copilot.Health {
 			return copilot.Health{Authenticated: true, Login: "octocat", Host: map[bool]string{true: "refreshed", false: "cached"}[refresh]}

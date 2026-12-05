@@ -30,9 +30,6 @@ type Config struct {
 	// GitHubToken authenticates to Copilot. When empty, the GitHub CLI's token
 	// (`gh auth token`) is used.
 	GitHubToken string
-	// Mode is deprecated and ignored: all APIs are served. Kept to warn
-	// deployments that still set MODE or --mode.
-	Mode string
 	// DefaultModel is the model used when a request does not specify one.
 	DefaultModel string
 	// CompletionTimeout is the total budget of one chat request, from session
@@ -71,7 +68,6 @@ func Load() *Config {
 		APIKey:                 os.Getenv("API_KEY"),
 		LogLevel:               strings.ToLower(envOrDefault("LOG_LEVEL", "info")),
 		GitHubToken:            os.Getenv("GITHUB_TOKEN"),
-		Mode:                   strings.ToLower(os.Getenv("MODE")),
 		DefaultModel:           envOrDefault("DEFAULT_MODEL", DefaultModel),
 		CompletionTimeout:      envPositiveDurationOrDefault("COMPLETION_TIMEOUT", DefaultCompletionTimeout),
 		SSEKeepAlive:           envDurationOrDefault("SSE_KEEPALIVE_INTERVAL", DefaultSSEKeepAlive),
@@ -80,7 +76,7 @@ func Load() *Config {
 }
 
 // ApplyFlags overrides configuration with CLI flag values (if non-empty).
-func (c *Config) ApplyFlags(flagHost, flagPort, flagMode, flagDefaultModel string) {
+func (c *Config) ApplyFlags(flagHost, flagPort, flagDefaultModel string) {
 	if flagHost != "" {
 		c.Host = flagHost
 	}
@@ -89,9 +85,6 @@ func (c *Config) ApplyFlags(flagHost, flagPort, flagMode, flagDefaultModel strin
 	}
 	if flagPort != "" {
 		c.Port = flagPort
-	}
-	if flagMode != "" {
-		c.Mode = strings.ToLower(flagMode)
 	}
 }
 

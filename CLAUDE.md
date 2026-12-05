@@ -31,7 +31,7 @@ HTTP server in front of Copilot's model API over HTTPS (this branch; `main` wrap
 - Agent endpoints in `internal/native`: `/v1/responses` (Codex) and `/v1/messages` (Claude Code), relayed byte for byte to the same Copilot API
 - `/models` (HTML) and `/openapi.json` from `internal/discovery`; every route in `cmd/server/routes.go` must be in the spec (a test enforces it)
 
-`MODE`/`--mode` are deprecated (ignored with a warning). Both APIs share the same backend via `internal/copilot.Client.ChatCompletion()`, which forwards OpenAI Chat Completions bodies natively or translates them to `/responses` and `/v1/messages`. The server is stateless: clients send full history, including tool results.
+There is no mode switch: every API is always served (`--mode`/`MODE` were removed in 2.0). All APIs share the same backend via `internal/copilot.Client.ChatCompletion()`, which forwards OpenAI Chat Completions bodies natively or translates them to `/responses` and `/v1/messages`. The server is stateless: clients send full history, including tool results.
 
 ### Package Isolation Rule
 
