@@ -41,6 +41,17 @@ public struct AdminClient: Sendable {
         try await get("admin/v1/stats")
     }
 
+    /// Every catalog model, including hidden and disabled ones, and the
+    /// changes the server saw since it started.
+    public func models() async throws -> ModelCatalogSnapshot {
+        try await get("admin/v1/models")
+    }
+
+    /// Like `models()`, but has the server fetch the catalog from Copilot first.
+    public func refreshModels() async throws -> ModelCatalogSnapshot {
+        try await send(request(path: "admin/v1/models/refresh", method: "POST", timeout: 30))
+    }
+
     /// Streams activity events until the connection ends or the task is
     /// cancelled. Callers reconnect on error.
     public func events() -> AsyncThrowingStream<ActivityEvent, Error> {

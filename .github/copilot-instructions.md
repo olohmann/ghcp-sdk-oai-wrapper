@@ -19,23 +19,23 @@ go test -tags e2e -v -run TestChatCompletions_Streaming -timeout 10m ./test/e2e/
 ## CLI Flags
 
 ```bash
-./server --mode openai --port 8080   # OpenAI-compatible mode (default)
-./server --mode ollama --port 11434  # Ollama-compatible mode
+./server --port 8080                 # Serves the OpenAI and Ollama APIs on one port
 ./server --version                   # Print version and exit
 ./server --healthcheck               # Probe the local health endpoint (exit 0 = healthy); used by the Docker HEALTHCHECK
 ./server --default-model gpt-6-luna  # Model used when a request omits one (default claude-haiku-5.5)
 ```
 
-CLI flags override their corresponding environment variables (`HOST`, `MODE`, `PORT`, `DEFAULT_MODEL`).
+CLI flags override their corresponding environment variables (`HOST`, `PORT`, `DEFAULT_MODEL`). `MODE`/`--mode` are deprecated: accepted, ignored, logged.
 
 ## Architecture
 
-This is an HTTP server that translates either the OpenAI or Ollama chat API into calls to Copilot's model API over HTTPS (this branch; `main` uses the Copilot SDK). A `--mode` switch selects the API surface. Both modes share the same backend — only the HTTP protocol layer differs.
+This is an HTTP server that serves the OpenAI and Ollama chat APIs on one port and translates them into calls to Copilot's model API over HTTPS (this branch; `main` uses the Copilot SDK). Both APIs share the same backend — only the HTTP protocol layer differs.
 
-**Request flow:** HTTP request → auth middleware → handler → `copilot.Client.ChatCompletion` (one streaming upstream request; OpenAI Chat Completions body) → handler relays chunks, or assembles them for buffered responses → mode-specific response.
+**Request flow:** HTTP request → auth middleware → handler → `copilot.Client.ChatCompletion` (one streaming upstream request; OpenAI Chat Completions body) → handler relays chunks, or assembles them for buffered responses → API-specific response.
 
-- **OpenAI mode** (default): Endpoints at `/v1/chat/completions`, `/v1/models`, `/healthz`. Streaming via SSE.
-- **Ollama mode**: Endpoints at `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/version`, `/`. Streaming via NDJSON.
+- **OpenAI**: `/v1/chat/completions`, `/v1/models`, `/v1/models/{id}`. Streaming via SSE.
+- **Ollama**: `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`, `/`. Streaming via NDJSON.
+- **Server**: `/healthz`, `/metrics`, `/models` (HTML), `/openapi.json`. Routes live in `cmd/server/routes.go`; a test requires every route to be in `internal/discovery/openapi.json` and the spec's `security: []` to match `publicPaths`, so update the spec with any route change.
 
 The server is stateless: clients send the full conversation, including tool calls and results, on every request.
 
@@ -47,6 +47,7 @@ The server is stateless: clients send the full conversation, including tool call
 - `internal/ollama` — **Self-contained** Ollama-compatible module: types, NDJSON streaming writer, and all handlers. Has zero imports from `internal/oai` or `internal/handler`.
 - `internal/middleware` — Bearer token auth with configurable exempt paths. API-format-agnostic (no dependency on `oai` or `ollama`).
 - `internal/config` — Configuration via environment variables, with CLI flag overrides via `ApplyFlags()`.
+- `internal/discovery` — public `/models` page (embedded `html/template`) and the hand-written OpenAPI 3.1 spec (`openapi.json`).
 - `internal/metrics` — Prometheus HTTP and Copilot metrics. Normalizes paths for both OpenAI and Ollama endpoints.
 - `internal/observe` — API-agnostic, in-memory activity recorder (metadata only — never prompts, responses or tool arguments), per-request `Tracker` in the request context, and non-blocking event bus. Used by both `handler` and `ollama`.
 - `internal/admin` — Loopback-only, token-protected admin API (`/admin/v1/*`) for the macOS app; enabled only when `ADMIN_ADDR` and `ADMIN_TOKEN` are both set. See `docs/admin-api.md`.
@@ -58,9 +59,9 @@ The server is stateless: clients send the full conversation, including tool call
 - **Zero external dependencies** beyond stdlib and Prometheus. No routers, no frameworks.
 - **Handlers are factory functions** returning `http.HandlerFunc` (e.g., `handler.ChatCompletions(client, logger)`), not methods on a struct.
 - **Structured logging** uses `log/slog` with JSON output. Pass `*slog.Logger` as a dependency, don't use global loggers.
-- **Error responses** use the mode-appropriate format: OpenAI handlers use `oai.WriteError()`, Ollama handlers use `ollama.WriteError()`.
+- **Error responses** use the API-appropriate format: OpenAI handlers use `oai.WriteError()`, Ollama handlers use `ollama.WriteError()`.
 - **Package isolation**: `internal/ollama` must not import `internal/oai` or `internal/handler` and vice versa. Shared logic lives in `internal/copilot` (e.g., `ChatCompletion`).
 - **E2E tests are build-tag gated** with `//go:build e2e`. They spin up the real server binary and call live Copilot.
 - **Unit tests** use stdlib `testing` + `httptest` only. No test frameworks.
-- **Configuration** is environment-variable-based (HOST, PORT, API_KEY, GITHUB_TOKEN, GH_PATH, LOG_LEVEL, MODE, DEFAULT_MODEL, COMPLETION_TIMEOUT, SSE_KEEPALIVE_INTERVAL, ADMIN_ADDR, ADMIN_TOKEN). CLI flags (`--host`, `--port`, `--mode`, `--default-model`) override env vars.
+- **Configuration** is environment-variable-based (HOST, PORT, API_KEY, GITHUB_TOKEN, GH_PATH, LOG_LEVEL, DEFAULT_MODEL, COMPLETION_TIMEOUT, SSE_KEEPALIVE_INTERVAL, ADMIN_ADDR, ADMIN_TOKEN). CLI flags (`--host`, `--port`, `--default-model`) override env vars.
 - **Commit identity**: commit with the locally configured git identity. Never set or override `user.name`/`user.email` (no `git config user.*`, `git -c user.email=…`, `--author`, or `GIT_AUTHOR_*`/`GIT_COMMITTER_*`). Never invent emails like `<login>@users.noreply.github.com` or `@example.com` — GitHub attributes legacy noreply addresses to whoever owns that login. CI rejects such commits.

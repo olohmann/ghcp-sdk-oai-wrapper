@@ -23,10 +23,13 @@ struct SampleData {
     var stats: ActivityStats
     var records: [RequestRecord]
     var catalog: [CatalogModel]
+    var models: ModelCatalogSnapshot
+    var modelTracker: ModelChangeTracker
 
     static func make(now: Date = Date()) -> SampleData {
-        SampleData(status: decode(status(now)), stats: decode(stats(now)),
-                   records: records(now).map { decode($0) }, catalog: catalog)
+        let (models, tracker) = modelCatalog(now)
+        return SampleData(status: decode(status(now)), stats: decode(stats(now)),
+                          records: records(now).map { decode($0) }, catalog: catalog, models: models, modelTracker: tracker)
     }
 
     // MARK: Server and account
@@ -38,7 +41,7 @@ struct SampleData {
         reset.day = 1
         let resetDate = Calendar.current.date(from: reset) ?? now
         return [
-            "version": "1.1.0", "mode": "openai", "listen_addr": "127.0.0.1:8080", "pid": 48213,
+            "version": "1.1.0", "listen_addr": "127.0.0.1:8080", "pid": 48213,
             "started_at": iso(startedAt), "uptime_seconds": Int(now.timeIntervalSince(startedAt)),
             "parked_sessions": 0, "in_flight": 1,
             "health": [
@@ -152,6 +155,41 @@ struct SampleData {
                      supportsReasoningEffort: id.hasPrefix("gpt-") || id.hasPrefix("claude-opus"))
     }
 
+    /// The full catalog as the admin API reports it, with one model added
+    /// two days ago and one retired yesterday.
+    private static func modelCatalog(_ now: Date) -> (ModelCatalogSnapshot, ModelChangeTracker) {
+        let started = now.addingTimeInterval(-3 * 86400)
+        var models = catalog.map { m in
+            let vendor = m.id.hasPrefix("claude") ? "Anthropic" : m.id.hasPrefix("gemini") ? "Google"
+                : m.id.hasPrefix("grok") ? "xAI" : m.id.hasPrefix("mai") ? "Microsoft" : "OpenAI"
+            let responsesOnly = m.id.hasPrefix("gpt") || m.id.hasPrefix("grok")
+            return CopilotModel(id: m.id, name: m.name ?? m.id, vendor: vendor,
+                                api: responsesOnly ? "responses" : "chat_completions",
+                                endpoints: responsesOnly ? ["/responses"] : ["/chat/completions"],
+                                contextWindow: m.contextWindow, maxOutputTokens: m.id.hasPrefix("gemini") ? 64_000 : 128_000,
+                                vision: m.supportsVision, tools: true, parallelToolCalls: true,
+                                structuredOutputs: !m.id.hasPrefix("gemini"), files: !m.id.hasPrefix("gemini"),
+                                reasoningEfforts: m.supportsReasoningEffort ? ["low", "medium", "high"] : [],
+                                firstSeen: started)
+        }
+        models += [
+            CopilotModel(id: "gpt-6-sol-2026-08-14", name: "GPT-6 Sol (pinned)", vendor: "OpenAI", status: "hidden",
+                         api: "responses", endpoints: ["/responses"], contextWindow: 400_000, maxOutputTokens: 128_000,
+                         tools: true, firstSeen: started),
+            CopilotModel(id: "grok-5-preview", name: "Grok 5 (Preview)", vendor: "xAI", status: "disabled", preview: true,
+                         api: "responses", endpoints: ["/responses"], contextWindow: 256_000, maxOutputTokens: 64_000,
+                         tools: true, firstSeen: started),
+        ]
+        let store = MemoryTrackerStore()
+        var tracker = ModelChangeTracker(store: store)
+        let added = "claude-opus-5.5"
+        let retired = CopilotModel(id: "gpt-5.2-sol", name: "GPT-5.2 Sol")
+        _ = tracker.update(models.filter { $0.id != added } + [retired], now: started)
+        _ = tracker.update(models.filter { $0.id != added }, now: now.addingTimeInterval(-86400))
+        _ = tracker.update(models, now: now.addingTimeInterval(-2 * 86400))
+        return (ModelCatalogSnapshot(models: models), tracker)
+    }
+
     // MARK: JSON
 
     private static func iso(_ d: Date) -> String {
@@ -170,4 +208,11 @@ struct SampleData {
             fatalError("invalid sample \(T.self): \(error)")
         }
     }
+}
+
+/// Tracker state for screenshots, kept in memory only.
+final class MemoryTrackerStore: ModelTrackerStore {
+    private var data: Data?
+    func load() -> Data? { data }
+    func save(_ data: Data) { self.data = data }
 }

@@ -22,6 +22,13 @@ struct GHCPApp: App {
         }
         .defaultSize(width: 1040, height: 620)
 
+        Window("Copilot Models", id: "models") {
+            ModelsView()
+                .environment(model)
+                .frame(minWidth: 760, minHeight: 420)
+        }
+        .defaultSize(width: 1000, height: 620)
+
         Settings {
             SettingsView()
                 .environment(model)

@@ -116,7 +116,6 @@ public struct CopilotHealth: Codable, Sendable, Equatable {
 
 public struct ServerStatus: Codable, Sendable, Equatable {
     public var version: String
-    public var mode: String
     public var listenAddr: String
     public var pid: Int
     public var startedAt: Date

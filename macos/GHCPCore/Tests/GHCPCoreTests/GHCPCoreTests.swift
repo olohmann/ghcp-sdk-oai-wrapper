@@ -339,15 +339,15 @@ import Testing
         let env = ProxyEnvironment.build(
             inherited: ["HOME": "/Users/me", "PATH": "/usr/bin", "GITHUB_TOKEN": "ghp_x", "GH_TOKEN": "y",
                         "COPILOT_GITHUB_TOKEN": "z", "API_KEY": "leak", "HTTP_PROXY": "http://p"],
-            port: 8080, mode: "openai", logLevel: "info", defaultModel: "", apiKey: "",
+            port: 8080, logLevel: "info", defaultModel: "", apiKey: "",
             adminToken: "tok", ghPath: "/opt/homebrew/bin/gh")
         #expect(env["HOST"] == "127.0.0.1" && env["PORT"] == "8080" && env["ADMIN_ADDR"] == "127.0.0.1:0")
         #expect(env["ADMIN_TOKEN"] == "tok" && env["GH_PATH"] == "/opt/homebrew/bin/gh" && env["COPILOT_CLI_PATH"] == nil)
         #expect(env["HOME"] == "/Users/me" && env["EXIT_WITH_PARENT"] == "true")
-        for leaked in ["GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN", "API_KEY", "HTTP_PROXY", "DEFAULT_MODEL"] {
+        for leaked in ["GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN", "API_KEY", "HTTP_PROXY", "DEFAULT_MODEL", "MODE"] {
             #expect(env[leaked] == nil, "\(leaked) must not be passed through")
         }
-        let withKey = ProxyEnvironment.build(inherited: [:], port: 1, mode: "ollama", logLevel: "debug",
+        let withKey = ProxyEnvironment.build(inherited: [:], port: 1, logLevel: "debug",
                                              defaultModel: "gpt-6-sol", apiKey: "k", adminToken: "t", ghPath: nil)
         #expect(withKey["API_KEY"] == "k" && withKey["DEFAULT_MODEL"] == "gpt-6-sol" && withKey["PATH"] != nil)
         #expect(withKey["GH_PATH"] == nil)
@@ -445,5 +445,67 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         let result = GitHubCLI.loginShellCommandPath("ls; (sleep 30 &)", timeout: 5)
         #expect(Date().timeIntervalSince(start) < 5)
         #expect(result == "/bin/ls")
+    }
+}
+
+@Suite struct ModelCatalogTests {
+    // As emitted by GET /admin/v1/models.
+    static let snapshot = """
+    {"models":[{"id":"gpt-6-sol","name":"GPT-6 Sol","vendor":"OpenAI","version":"gpt-6-sol-2026-11","preview":false,
+      "status":"available","api":"responses","endpoints":["/responses"],"context_window":1000000,"max_output_tokens":128000,
+      "vision":true,"tools":true,"parallel_tool_calls":true,"structured_outputs":true,"files":true,
+      "reasoning_efforts":["low","high"],"first_seen":"2026-12-05T09:00:00.123456789Z"}],
+     "changes":[{"time":"2026-12-05T12:00:00Z","model":"gpt-6-sol","name":"GPT-6 Sol","change":"added","status":"available"}]}
+    """
+
+    @Test func decodesSnapshot() throws {
+        let s = try AdminJSON.decoder().decode(ModelCatalogSnapshot.self, from: Data(Self.snapshot.utf8))
+        #expect(s.error == nil && s.models.count == 1 && s.changes.first?.change == "added")
+        let m = s.models[0]
+        #expect(m.contextWindow == 1_000_000 && m.maxPromptTokens == nil && m.reasoningEfforts == ["low", "high"] && m.isAvailable)
+    }
+
+    final class MemoryStore: ModelTrackerStore {
+        var data: Data?
+        func load() -> Data? { data }
+        func save(_ data: Data) { self.data = data }
+    }
+
+    @Test func trackerBaselineAdditionsRemovalsAndPersistence() {
+        let store = MemoryStore()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let a = CopilotModel(id: "a", name: "A"), b = CopilotModel(id: "b", name: "B")
+        var tracker = ModelChangeTracker(store: store)
+        #expect(tracker.update([a, b], now: t0).isEmpty, "the first catalog is the baseline")
+        #expect(!tracker.isNew("a", now: t0) && tracker.firstSeen("a") == nil)
+
+        let c = CopilotModel(id: "c", name: "C", status: "disabled")
+        let hidden = CopilotModel(id: "h", name: "H", status: "hidden")
+        let t1 = t0.addingTimeInterval(3600)
+        var reloaded = ModelChangeTracker(store: store)
+        let diff = reloaded.update([a, c, hidden], now: t1)
+        #expect(diff.added.map(\.id) == ["c", "h"] && diff.removed.map(\.id) == ["b"])
+        #expect(reloaded.isNew("c", now: t1) && reloaded.firstSeen("c") == t1)
+        #expect(!reloaded.isNew("c", now: t1.addingTimeInterval(ModelChangeTracker.newPeriod)))
+        #expect(reloaded.recentlyRemoved(now: t1).map(\.id) == ["b"])
+        #expect(reloaded.recentlyRemoved(now: t1.addingTimeInterval(ModelChangeTracker.removedPeriod + 1)).isEmpty)
+
+        let note = diff.notification
+        #expect(note?.title == "Copilot models changed")
+        #expect(note?.body == "New: C (enable it in your Copilot settings)\nRemoved: B", "hidden models are not announced")
+
+        // A model that comes back is no longer listed as removed.
+        var again = ModelChangeTracker(store: store)
+        #expect(again.update([a, b, c, hidden], now: t1.addingTimeInterval(60)).added.map(\.id) == ["b"])
+        #expect(again.recentlyRemoved(now: t1).isEmpty)
+    }
+
+    @Test func notificationTitles() {
+        var d = ModelChangeTracker.Diff()
+        #expect(d.notification == nil)
+        d.added = [CopilotModel(id: "h", name: "H", status: "hidden")]
+        #expect(d.notification == nil)
+        d.added.append(CopilotModel(id: "x", name: "X"))
+        #expect(d.notification?.title == "New Copilot model: X" && d.notification?.body == "New: X")
     }
 }

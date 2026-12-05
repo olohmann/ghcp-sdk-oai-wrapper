@@ -134,7 +134,7 @@ func main() {
 		adminSrv = &http.Server{
 			Handler: admin.Handler(cfg.AdminToken, admin.Deps{
 				Version: version, Mode: "all", ListenAddr: listener.Addr().String(), StartedAt: startedAt,
-				Recorder: recorder, Health: client.Health, Logger: logger,
+				Recorder: recorder, Health: client.Health, Catalog: client, Logger: logger,
 			}),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,

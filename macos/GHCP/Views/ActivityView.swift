@@ -248,8 +248,8 @@ private struct HealthTab: View {
                 if let d = model.health.detail { Text(d).foregroundStyle(.secondary) }
                 if let s = model.status {
                     LabeledContent("Version", value: s.version)
-                    LabeledContent("Listening on", value: "http://\(s.listenAddr)/v1")
-                    LabeledContent("Mode", value: s.mode)
+                    LabeledContent("OpenAI API", value: "http://\(s.listenAddr)/v1")
+                    LabeledContent("Ollama API", value: "http://\(s.listenAddr)")
                     LabeledContent("Uptime", value: Format.uptime(s.uptimeSeconds))
                     LabeledContent("Parked tool sessions", value: "\(s.parkedSessions)")
                     LabeledContent("Process ID", value: "\(s.pid)")

@@ -34,10 +34,12 @@ All responses are JSON. Timestamps use RFC 3339.
 
 | Method and path | Description |
 |---|---|
-| `GET /admin/v1/status` | Version, mode, listen address, PID, uptime, in-flight count, and Copilot health (`parked_sessions` is always `0`; the server keeps no tool sessions) |
+| `GET /admin/v1/status` | Version, listen address, PID, uptime, in-flight count, and Copilot health (`mode` is always `all` and `parked_sessions` always `0`; both are kept for older clients) |
 | `POST /admin/v1/health/refresh` | Same as `status`, but refreshes Copilot health first |
 | `GET /admin/v1/requests?limit=N` | Recent request records, newest first, in-flight requests included. Default 100, maximum 500 |
 | `GET /admin/v1/stats` | Totals, per-model aggregates (requests, errors, tool rounds, p50/p95 latency, usage), and per-client counts |
+| `GET /admin/v1/models` | Every catalog model, including hidden and disabled ones, with its capabilities, and the catalog changes seen since the server started (newest first). See [Models](#models) |
+| `POST /admin/v1/models/refresh` | Same as `models`, but fetches the catalog from Copilot first |
 | `GET /admin/v1/events` | Server-Sent Events: one `data: {"type":…,"record":…}` line per change, with a `: ping` comment every 15 s |
 
 ### Request record
@@ -79,3 +81,27 @@ Copilot reports for the request, in AI units (0 when not reported).
 | `cancelled` | The client disconnected before the request finished |
 
 Event `type` is `started`, `updated` (first token, tool call, or error), or `finished`.
+
+### Models
+
+```json
+{
+  "models": [{
+    "id": "claude-sonnet-5.5", "name": "Claude Sonnet 5.5", "vendor": "Anthropic",
+    "version": "claude-sonnet-5.5", "preview": false, "status": "available",
+    "api": "chat_completions", "endpoints": ["/chat/completions", "/v1/messages"],
+    "context_window": 1000000, "max_prompt_tokens": 872000, "max_output_tokens": 128000,
+    "vision": true, "tools": true, "parallel_tool_calls": true, "structured_outputs": true,
+    "files": true, "reasoning_efforts": ["low", "medium", "high"],
+    "first_seen": "2026-12-05T09:00:00Z"
+  }],
+  "changes": [{"time": "2026-12-05T12:00:00Z", "model": "gpt-6.2-sol", "name": "GPT-6.2 Sol",
+               "change": "added", "status": "available"}],
+  "error": "set only when the catalog could not be loaded"
+}
+```
+
+`status` is `available` (in the Copilot model picker), `hidden` (served but not in the picker) or
+`disabled` (must be enabled in the Copilot policy settings). `change` is `added`, `removed` or
+`status` (the model's status changed to `status`). The first catalog after start is the baseline,
+so `first_seen` for its models is the server's start time.

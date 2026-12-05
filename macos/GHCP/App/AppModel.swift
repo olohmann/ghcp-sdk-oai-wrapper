@@ -26,6 +26,10 @@ final class AppModel {
     private(set) var stats: ActivityStats?
     private(set) var activity = ActivityLog()
     private(set) var catalog: [CatalogModel] = []
+    /// Every catalog model with its capabilities, from the admin API.
+    private(set) var models: ModelCatalogSnapshot?
+    private(set) var modelTracker: ModelChangeTracker
+    private(set) var refreshingModels = false
     private(set) var connected = false
     private(set) var appliedSignature: LaunchSignature?
     /// The GitHub CLI the server takes its token from; nil when not found.
@@ -41,6 +45,7 @@ final class AppModel {
 
     private init() {
         settings = AppSettings()
+        modelTracker = ModelChangeTracker(store: UserDefaultsTrackerStore())
         raycast = RaycastIntegration(settings: settings)
         raycast.model = self
         supervisor.onCrash = { [weak self] in self?.notifyCrash() }
@@ -50,6 +55,7 @@ final class AppModel {
     /// touches UserDefaults, the Keychain, Raycast's files or the network.
     private init(sample: SampleData) {
         settings = AppSettings(sample: ())
+        modelTracker = sample.modelTracker
         raycast = RaycastIntegration(settings: settings, sampleStatus: .upToDate)
         raycast.model = self
         loadSample(sample)
@@ -63,6 +69,7 @@ final class AppModel {
         stats = sample.stats
         activity.replace(with: sample.records)
         catalog = sample.catalog
+        models = sample.models
         connected = true
         raycast.refreshStatus()
     }
@@ -112,6 +119,8 @@ final class AppModel {
     var needsRestart: Bool { appliedSignature != nil && appliedSignature != settings.launchSignature }
 
     var baseURL: URL { URL(string: "http://127.0.0.1:\(appliedSignature?.port ?? settings.port)/v1")! }
+    var ollamaURL: URL { URL(string: "http://127.0.0.1:\(appliedSignature?.port ?? settings.port)")! }
+    var modelsPageURL: URL { ollamaURL.appending(path: "models") }
 
     var health: Health {
         switch supervisor.state {
@@ -211,6 +220,21 @@ final class AppModel {
         if let models = try? await ModelCatalog.fetch(baseURL: baseURL, apiKey: key), !models.isEmpty {
             catalog = models
             raycast.refreshStatus()
+        }
+        await loadModels(refresh: false)
+    }
+
+    /// Loads the full catalog from the admin API (refresh: from Copilot) and
+    /// notifies about models added or removed since the app last looked.
+    func loadModels(refresh: Bool) async {
+        guard let client, !refreshingModels else { return }
+        refreshingModels = true
+        defer { refreshingModels = false }
+        guard let snapshot = try? await (refresh ? client.refreshModels() : client.models()) else { return }
+        models = snapshot
+        guard snapshot.error == nil, !snapshot.models.isEmpty else { return }
+        if let note = modelTracker.update(snapshot.models).notification {
+            notify(id: "models", title: note.title, body: note.body, every: 0)
         }
     }
 

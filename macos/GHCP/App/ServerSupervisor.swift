@@ -164,7 +164,7 @@ final class ServerSupervisor {
     }
 
     static func environment(for s: LaunchSignature, token: String, ghPath: String?) -> [String: String] {
-        ProxyEnvironment.build(inherited: ProcessInfo.processInfo.environment, port: s.port, mode: s.mode,
+        ProxyEnvironment.build(inherited: ProcessInfo.processInfo.environment, port: s.port,
                                logLevel: s.logLevel, defaultModel: s.defaultModel, apiKey: s.apiKey,
                                adminToken: token, ghPath: ghPath)
     }

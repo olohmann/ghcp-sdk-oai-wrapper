@@ -24,12 +24,13 @@ make run            # Build and run the server
 
 ## Architecture
 
-Dual-mode HTTP server in front of Copilot's model API over HTTPS (this branch; `main` wraps the Copilot SDK):
+HTTP server in front of Copilot's model API over HTTPS (this branch; `main` wraps the Copilot SDK), serving on one port:
 
-- `--mode openai` (default): OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/models`)
-- `--mode ollama`: Ollama-compatible endpoints (`/api/chat`, `/api/generate`, `/api/tags`, etc.)
+- OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/models`)
+- Ollama-compatible endpoints (`/api/chat`, `/api/generate`, `/api/tags`, etc.)
+- `/models` (HTML) and `/openapi.json` from `internal/discovery`; every route in `cmd/server/routes.go` must be in the spec (a test enforces it)
 
-Both modes share the same backend via `internal/copilot.Client.ChatCompletion()`, which forwards OpenAI Chat Completions bodies natively or translates them to `/responses` and `/v1/messages`. The server is stateless: clients send full history, including tool results.
+`MODE`/`--mode` are deprecated (ignored with a warning). Both APIs share the same backend via `internal/copilot.Client.ChatCompletion()`, which forwards OpenAI Chat Completions bodies natively or translates them to `/responses` and `/v1/messages`. The server is stateless: clients send full history, including tool results.
 
 ### Package Isolation Rule
 
@@ -40,7 +41,7 @@ Both modes share the same backend via `internal/copilot.Client.ChatCompletion()`
 - Zero external frameworks (stdlib + Prometheus only)
 - Handlers are factory functions returning `http.HandlerFunc`
 - Structured logging with `log/slog` (JSON output)
-- Configuration via env vars; CLI flags (`--host`, `--port`, `--mode`, `--default-model`) override env vars
+- Configuration via env vars; CLI flags (`--host`, `--port`, `--default-model`) override env vars
 - `internal/observe` records request metadata only (never prompts/responses/tool arguments); `internal/admin` is loopback-only and requires both `ADMIN_ADDR` and `ADMIN_TOKEN`
 - macOS app "Copilot Model Bridge" lives in `macos/` (SwiftUI + `GHCPCore` package, XcodeGen, Sparkle updates). The app signs in through the user's GitHub CLI (`gh`, found via the login shell and passed as `GH_PATH`); it bundles only `ghcp-server`. Run `make mac-test`; the Raycast integration is opt-in and must not read/write Raycast files while disabled
 - macOS release is local, after the tag's release.yml run: `macos/scripts/release.sh X.Y.Z` (signs, notarizes, uploads DMG/zip/appcast, updates `olohmann/homebrew-tap`). Never ship a tag without running it, or Sparkle's latest appcast disappears. See `docs/macos-release.md`

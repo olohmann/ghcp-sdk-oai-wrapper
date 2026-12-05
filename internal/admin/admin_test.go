@@ -28,6 +28,7 @@ func testServer(t *testing.T) (*httptest.Server, *observe.Recorder) {
 			return copilot.Health{Authenticated: true, Login: "octocat", Host: map[bool]string{true: "refreshed", false: "cached"}[refresh]}
 		},
 		ParkedSessions: func() int { return 2 },
+		Catalog:        &fakeCatalog{},
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	srv := httptest.NewServer(h)
@@ -164,5 +165,40 @@ func TestEventsStream(t *testing.T) {
 	}
 	if strings.Join(types, ",") != "started,finished" {
 		t.Fatalf("event types = %v", types)
+	}
+}
+
+type fakeCatalog struct{ refreshed bool }
+
+func (f *fakeCatalog) ListAllModels(context.Context) ([]copilot.Model, error) {
+	ctx := 1000
+	return []copilot.Model{{ID: "m", Name: "M", Vendor: "v", Status: copilot.StatusHidden, ContextWindow: &ctx,
+		ToolCalls: true, Endpoints: []string{"/responses"}, FirstSeen: time.Unix(0, 0).UTC()}}, nil
+}
+
+func (f *fakeCatalog) ModelChanges() []copilot.ModelChange {
+	return []copilot.ModelChange{{Model: "m", Change: "added", Status: copilot.StatusHidden, Time: time.Unix(0, 0).UTC()}}
+}
+
+func (f *fakeCatalog) RefreshModels(context.Context) error {
+	f.refreshed = true
+	return &copilot.Error{Status: http.StatusBadGateway, Message: "catalog down"}
+}
+
+func TestModels(t *testing.T) {
+	srv, _ := testServer(t)
+	resp := do(t, srv, http.MethodGet, "/admin/v1/models", testToken)
+	body, _ := io.ReadAll(resp.Body)
+	want := `{"models":[{"id":"m","name":"M","vendor":"v","preview":false,"status":"hidden","api":"responses","endpoints":["/responses"],` +
+		`"context_window":1000,"vision":false,"tools":true,"parallel_tool_calls":false,"structured_outputs":false,"files":true,` +
+		`"reasoning_efforts":[],"first_seen":"1970-01-01T00:00:00Z"}],` +
+		`"changes":[{"time":"1970-01-01T00:00:00Z","model":"m","change":"added","status":"hidden"}]}`
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != want {
+		t.Fatalf("%d\n got %s\nwant %s", resp.StatusCode, body, want)
+	}
+	resp = do(t, srv, http.MethodPost, "/admin/v1/models/refresh", testToken)
+	var m Models
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil || m.Error != "catalog down" || len(m.Models) != 1 {
+		t.Fatalf("refresh = %+v, %v", m, err)
 	}
 }

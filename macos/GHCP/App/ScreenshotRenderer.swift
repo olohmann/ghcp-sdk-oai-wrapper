@@ -47,6 +47,12 @@ enum ScreenshotRenderer {
                     try write(captureWindow(w, appearance, chrome: activityChrome),
                               dir.appending(path: "activity-\(pane.rawValue)-\(suffix).png"))
                 }
+                let modelsHost = makeHost(ModelsView().environment(model))
+                modelsHost.sceneBridgingOptions = [.title, .toolbars]
+                let mw = makeWindow(size: NSSize(width: 1100, height: 640), appearance: appearance) { $0.contentView = modelsHost }
+                mw.title = "Copilot Models"
+                try write(captureWindow(mw, appearance, chrome: Chrome(toolbarSymbols: ["arrow.clockwise"])),
+                          dir.appending(path: "models-\(suffix).png"))
                 try write(settings(model, appearance), dir.appending(path: "settings-integrations-\(suffix).png"))
             }
             try write(icon(), dir.appending(path: "icon.png"))

@@ -22,10 +22,6 @@ private struct GeneralSettings: View {
         Form {
             Section("Proxy") {
                 TextField("Port", value: $settings.port, format: .number.grouping(.never))
-                Picker("API", selection: $settings.mode) {
-                    Text("OpenAI-compatible").tag("openai")
-                    Text("Ollama-compatible").tag("ollama")
-                }
                 Picker("Default model", selection: $settings.defaultModel) {
                     Text("Server default").tag("")
                     ForEach(model.catalog) { Text(RaycastConfig.displayName(for: $0)).tag($0.id) }
@@ -33,7 +29,7 @@ private struct GeneralSettings: View {
                 Picker("Log level", selection: $settings.logLevel) {
                     ForEach(["debug", "info", "warn", "error"], id: \.self) { Text($0.capitalized).tag($0) }
                 }
-                Text("The proxy listens on 127.0.0.1 only and uses your GitHub Copilot sign-in.")
+                Text("The proxy listens on 127.0.0.1 only and uses your GitHub Copilot sign-in. It serves the OpenAI API under /v1 and the Ollama API on the same port.")
                     .font(.caption).foregroundStyle(.secondary)
                 if model.needsRestart {
                     HStack {
@@ -48,7 +44,7 @@ private struct GeneralSettings: View {
                     get: { _ = settings.launchAtLoginRevision; return settings.launchAtLogin },
                     set: { settings.launchAtLogin = $0 }))
                 if let e = settings.launchAtLoginError { Text(e).font(.caption).foregroundStyle(.red) }
-                Toggle("Notify about crashes, sign-out and low quota", isOn: $settings.notificationsEnabled)
+                Toggle("Notify about crashes, sign-out, low quota and model changes", isOn: $settings.notificationsEnabled)
                     .onChange(of: settings.notificationsEnabled) { _, on in if on { model.requestNotificationPermission() } }
             }
             UpdatesSection(updater: model.updater)

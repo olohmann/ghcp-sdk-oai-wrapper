@@ -39,7 +39,7 @@ vision, reasoning effort, and file attachments.
 OpenAI SDK · Raycast · LangChain · Open WebUI · curl          Ollama clients
                  │                                                  │
                  ▼                                                  ▼
-          /v1/chat/completions  ◄──── --mode openai | ollama ────►  /api/chat
+          /v1/chat/completions  ◄───────── one port ─────────►  /api/chat
                  └──────────────────────────┬───────────────────────┘
                                             ▼
         Copilot API (HTTPS): /chat/completions · /responses · /v1/messages
@@ -49,12 +49,13 @@ OpenAI SDK · Raycast · LangChain · Open WebUI · curl          Ollama clients
 
 | | |
 |---|---|
-| 🔌 **Two API surfaces** | OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) or Ollama-compatible (`/api/chat`, `/api/generate`, `/api/tags`, …), selected with `--mode`. |
-| ⚡ **Streaming** | SSE in OpenAI mode and NDJSON in Ollama mode, with explicit error events instead of silent hangs. |
+| 🔌 **Two APIs, one port** | OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) and Ollama-compatible (`/api/chat`, `/api/generate`, `/api/tags`, …), with tools, reasoning and structured output on both. |
+| ⚡ **Streaming** | SSE for OpenAI clients and NDJSON for Ollama clients, with explicit error events instead of silent hangs. |
 | 🛠️ **Tool calling** | Structured OpenAI `tool_calls`, executed by **your** client. Supports multi-round flows, parallel calls, and tools discovered mid-turn. |
 | 👁️ **Vision and files** | `image_url` parts and inline `file` parts (PDF and text) as base64 data URIs. |
-| 🧠 **Reasoning effort** | Per-request `reasoning_effort`, validated by Copilot against each model's levels. |
-| 📇 **Rich model catalog** | `/v1/models` exposes `context_window`, `supports_vision`, and the reasoning levels from Copilot's catalog. |
+| 🧠 **Reasoning** | Per-request `reasoning_effort` (Ollama: `think`), validated against each model's levels; reasoning text as `reasoning_content` (Ollama: `thinking`). |
+| 🗂️ **Structured output** | `response_format` JSON schemas (Ollama: `format`) go to an API that enforces them. |
+| 📇 **Self-documenting** | `/v1/models` with capabilities and limits, a browsable [`/models`](#-exploring-models) page that tracks new and retired models, and an OpenAPI description at `/openapi.json`. |
 | 🔐 **Auth** | Optional bearer-token API auth; Copilot auth through `GITHUB_TOKEN` or the GitHub CLI's login. |
 | 📈 **Observability** | Prometheus `/metrics`, structured JSON logs (`log/slog`), and `/healthz`. |
 | 🍏 **[Mac menu bar app](#-copilot-model-bridge-for-macos)** | **Copilot Model Bridge** runs everything locally with one click, and shows live request activity, quota and optional Raycast setup. |
@@ -90,7 +91,7 @@ make run                        # build + run on :8080
 make install                    # → ~/.local/bin
 
 PORT=9090 API_KEY=my-secret LOG_LEVEL=debug ghcp-sdk-oai-wrapper
-ghcp-sdk-oai-wrapper --mode ollama --port 11434
+ghcp-sdk-oai-wrapper --port 11434   # Ollama's default port, for clients that assume it
 ```
 
 ### Say hello
@@ -113,7 +114,8 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-Use `GET /v1/models` to list the model IDs available to your Copilot account.
+Open <http://localhost:8080/models> to browse the models available to your Copilot account, or
+call `GET /v1/models`. Ollama clients use the same server: `OLLAMA_HOST=http://localhost:8080`.
 
 ## ⚙️ Configuration
 
@@ -121,7 +123,6 @@ Use `GET /v1/models` to list the model IDs available to your Copilot account.
 |---|---|---|---|
 | `HOST` | `--host` | *(all interfaces)* | Listen address, e.g. `127.0.0.1` for local clients only |
 | `PORT` | `--port` | `8080` | HTTP listen port |
-| `MODE` | `--mode` | `openai` | API surface: `openai` or `ollama` |
 | `DEFAULT_MODEL` | `--default-model` | `claude-haiku-5.5` | Model used when a request omits `model` |
 | `API_KEY` | | *(empty)* | Bearer token required from clients; auth is disabled when empty |
 | `GITHUB_TOKEN` | | *(empty)* | GitHub token for Copilot; when empty, `gh auth token` is used |
@@ -132,7 +133,8 @@ Use `GET /v1/models` to list the model IDs available to your Copilot account.
 | `ADMIN_ADDR` | | *(disabled)* | Loopback `host:port` for the [admin API](docs/admin-api.md) (`127.0.0.1:0` picks a free port) |
 | `ADMIN_TOKEN` | | *(empty)* | Bearer token for the admin API; required together with `ADMIN_ADDR` |
 
-Flags override environment variables. Additional commands:
+Flags override environment variables. `MODE` and `--mode` from earlier versions are ignored
+with a warning: every API is always served. Additional commands:
 
 - `--version` prints the version.
 - `--healthcheck` probes the local health endpoint and exits with `0` when healthy.
@@ -144,12 +146,18 @@ Copilot runtime.
 
 ### Endpoints
 
-| OpenAI mode (default) | Ollama mode |
-|---|---|
-| `POST /v1/chat/completions`: chat, SSE streaming, tools | `POST /api/chat`: chat, NDJSON streaming |
-| `GET /v1/models`: model catalog and capabilities | `POST /api/generate`: prompt completion |
-| `GET /healthz`: health *(no auth)* | `GET /api/tags`, `POST /api/show`: models |
-| `GET /metrics`: Prometheus *(no auth)* | `GET /api/version`, `GET /`: version and health *(no auth)* |
+All endpoints are served on the same port. Point OpenAI clients at `http://<host>:8080/v1` and
+Ollama clients at `http://<host>:8080`. The [OpenAPI description](internal/discovery/openapi.json)
+is served at `/openapi.json`.
+
+| OpenAI API | Ollama API | Server *(no auth)* |
+|---|---|---|
+| `POST /v1/chat/completions`: chat, SSE streaming, tools | `POST /api/chat`: chat, NDJSON streaming, tools | `GET /models`: models page |
+| `GET /v1/models`: models and capabilities | `POST /api/generate`: prompt completion | `GET /openapi.json`: API description |
+| `GET /v1/models/{id}`: one model | `GET /api/tags`, `POST /api/show`, `GET /api/ps`: models | `GET /healthz`, `GET /metrics` |
+| | `GET /api/version`, `GET /` *(no auth)* | |
+
+With `API_KEY` set, clients send it as `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
 <details>
 <summary><b>⚡ Streaming</b></summary>
@@ -229,38 +237,59 @@ format:
   such as `low`, `medium`, `high`, `xhigh`, and `max` are model-dependent.
 - Omit the field or set it to `null` to use the model's default.
 - Unsupported values return **HTTP 400** from Copilot before streaming starts.
+- When the model shares its reasoning, the text arrives as `reasoning_content` on the message
+  (streaming: on the deltas), as in DeepSeek-style clients. Not every model shares it.
 
 </details>
 
 <details>
-<summary><b>📇 Model catalog</b></summary>
+<summary><b>🗂️ Structured output</b></summary>
 
-`GET /v1/models` lists the chat models of your Copilot account's model picker, as standard
-OpenAI model objects extended with metadata from Copilot's catalog:
+```json
+{"model": "claude-sonnet-5.5", "messages": [{"role": "user", "content": "Capital of France?"}],
+ "response_format": {"type": "json_schema", "json_schema": {"name": "answer",
+   "schema": {"type": "object", "properties": {"capital": {"type": "string"}}, "required": ["capital"]}}}}
+```
 
-| Field | Meaning |
-|---|---|
-| `name` | Display name, e.g. "Claude Sonnet 5.5"; omitted when not reported |
-| `context_window` | Total context limit in tokens; omitted when not reported |
-| `supports_vision` | Image input support; always present |
-| `supports_reasoning_effort` | Whether `reasoning_effort` is accepted |
-| `supported_reasoning_efforts` | Exact levels; omitted when unknown |
+- Use a model with `supports_structured_outputs: true`; others return **HTTP 400** (Copilot's
+  `/chat/completions` would silently ignore the schema).
+- Schema requests go to an API that enforces the schema: the Responses API (GPT, Grok and MAI
+  models) or the Messages API (Claude). `strict` defaults to `false`, as in the OpenAI Chat
+  Completions API. For Claude, objects without `additionalProperties` get
+  `"additionalProperties": false`, which the Messages API requires.
+- `{"type": "json_object"}` is passed on as a hint; models may still wrap the JSON in prose.
 
-Values are never inferred from model names or vendor defaults.
+</details>
+
+<details>
+<summary><b>🦙 Ollama API</b></summary>
+
+The Ollama endpoints follow the current Ollama API, so the official `ollama` libraries and
+Ollama-based apps work unchanged:
+
+- `/api/chat` supports `tools` (results go back as `role: "tool"` messages with `tool_name`),
+  `think` (`true`, `false` or a level such as `"high"`; reasoning text arrives in `thinking`),
+  `format` (`"json"` or a JSON schema) and `images`.
+- `/api/generate` supports `system`, `images`, `think` and `format`. `raw` and `suffix` return
+  **HTTP 400**.
+- `/api/show` reports `capabilities` (`completion`, `tools`, `vision`, `thinking`) and the context
+  length in `model_info`; unknown models return **404**. `/api/ps` is always empty.
+- Options: `temperature`, `top_p`, `num_predict` and `stop`. Model management (`pull`, `create`,
+  `delete`, …) and `keep_alive` don't apply to Copilot models.
 
 </details>
 
 <details>
 <summary><b>🧯 Completion failures and timeouts</b></summary>
 
-- Each chat request has a total budget, five minutes by default (`COMPLETION_TIMEOUT`), in both
-  OpenAI and Ollama mode.
+- Each chat request has a total budget, five minutes by default (`COMPLETION_TIMEOUT`), on both
+  APIs.
 - Copilot errors are returned explicitly; they are never reported as empty "successful" answers.
 - Errors before streaming starts keep Copilot's HTTP status, error type and code. Network
   failures and truncated responses return **502**; a timeout returns **504**.
 - After SSE has started, failures are sent as an OpenAI `error` event followed by `[DONE]`,
   without a `finish_reason`.
-- In Ollama mode, failures before any output use the HTTP status; after streaming has started,
+- On the Ollama API, failures before any output use the HTTP status; after streaming has started,
   the stream ends with an `{"error": "..."}` line and no `"done": true`.
 
 </details>
@@ -281,6 +310,43 @@ metrics and recorded per request for the [admin API](docs/admin-api.md).
 Usage is omitted when Copilot reports none.
 
 </details>
+
+## 🔎 Exploring models
+
+GitHub adds and retires Copilot models regularly. The server tracks the catalog and shows it in
+several ways:
+
+- **`/models`**: a page listing every model of your account with its status, upstream API,
+  context and output limits, capabilities and reasoning levels, plus the changes since the
+  server started. It needs no API key and shows no account data beyond the model list.
+- **`GET /v1/models`**: the models in your Copilot model picker. Add `?all=true` to include
+  models that are `hidden` (served but not in the picker, such as pinned versions) or
+  `disabled` (enable them in your [Copilot settings](https://github.com/settings/copilot)
+  first). `GET /v1/models/{id}` returns one model. The objects parse with both the OpenAI and the
+  Anthropic SDKs.
+- **Changes**: the catalog is cached for ten minutes and refreshed when it is next used (any
+  request, the models page or the Mac app). The server compares each refresh with the previous
+  one, logs `model catalog changed` with the added, removed and changed IDs, and counts them in
+  `copilot_model_catalog_changes_total`. The Mac app shows a **New** badge for a week and can
+  notify you.
+
+| `/v1/models` field | Meaning |
+|---|---|
+| `name`, `vendor`, `version`, `preview` | From Copilot's catalog |
+| `status` | `available`, `hidden` or `disabled` |
+| `api` | Upstream API used for chat: `chat_completions` or `responses` |
+| `endpoints` | Copilot endpoints the model supports |
+| `context_window`, `max_prompt_tokens`, `max_output_tokens` | Token limits; omitted when not reported |
+| `supports_tools`, `supports_parallel_tool_calls`, `supports_vision`, `supports_structured_outputs`, `supports_files` | Capabilities |
+| `supports_reasoning_effort`, `supported_reasoning_efforts` | Reasoning levels |
+| `created`, `created_at` | When this server first saw the model |
+
+Values come from Copilot's catalog and are never inferred from model names.
+
+```bash
+curl -s localhost:8080/v1/models?all=true -H "Authorization: Bearer my-secret" \
+  | jq -r '.data[] | [.id, .status, .context_window, (.supported_reasoning_efforts // [] | join(","))] | @tsv'
+```
 
 ## 🍏 Copilot Model Bridge for macOS
 
@@ -308,6 +374,7 @@ Or grab the signed, notarized DMG from the [latest release](https://github.com/o
 - ⚡ **Live activity:** client, model, latency, time to first token, tool calls, tokens and errors for every request, with per-model p50/p95 latency.
 - 🔐 **Local and private:** listens on `127.0.0.1` only, uses your own `gh` login (the token is never stored by the app), and keeps metadata only in memory. Prompts and responses are never recorded.
 - 📊 **Copilot at a glance:** your account, premium-request quota, and alerts for sign-out, crashes and low quota.
+- 🔎 **Models window:** every model with its capabilities and limits, a **New** badge for recent additions, recently retired models, and optional notifications when GitHub changes the catalog.
 - 🪄 **Raycast, if you want it:** an opt-in integration adds a "GitHub Copilot (local)" provider built from your live model catalog. It shows a diff and asks before writing, and it only ever touches its own block.
 - 🔄 **Always current:** Sparkle checks for EdDSA-signed updates once a day.
 
@@ -358,7 +425,7 @@ built on **distroless** `gcr.io/distroless/cc-debian13`.
 - It runs as uid/gid `1000`.
 - Its `HEALTHCHECK` uses `/server --healthcheck`.
 
-> Configure containers through environment variables (`PORT`, `MODE`, …), not CLI flags.
+> Configure containers through environment variables (`PORT`, `API_KEY`, …), not CLI flags.
 > The health check runs as a separate process and reads only the environment.
 
 ```bash
@@ -413,6 +480,8 @@ The chart is also available in the repository at `charts/ghcp-sdk-oai-wrapper/`.
 | `copilot_tokens_total` | Counter | model, type (`input`, `cache_read`, `cache_write`, `output`, `reasoning`) |
 | `copilot_ai_units_total` | Counter | model |
 | `copilot_image_attachments_total` | Counter | — |
+| `copilot_models` | Gauge | status (`available`, `hidden`, `disabled`) |
+| `copilot_model_catalog_changes_total` | Counter | change (`added`, `removed`, `status`) |
 
 Token types `input` (uncached prompt), `cache_read`, `cache_write` and `output` are disjoint, so
 their sum is the total; `reasoning` is the part of `output` spent on reasoning.

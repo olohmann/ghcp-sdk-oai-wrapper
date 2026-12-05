@@ -91,14 +91,13 @@ public struct ActivityLog: Sendable {
 public enum ProxyEnvironment {
     static let inheritedKeys = ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "LC_ALL", "SHELL"]
 
-    public static func build(inherited: [String: String], port: Int, mode: String, logLevel: String,
+    public static func build(inherited: [String: String], port: Int, logLevel: String,
                              defaultModel: String, apiKey: String, adminToken: String, ghPath: String?) -> [String: String] {
         var env: [String: String] = [:]
         for key in inheritedKeys { if let v = inherited[key] { env[key] = v } }
         env["PATH"] = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         env["HOST"] = "127.0.0.1"
         env["PORT"] = String(port)
-        env["MODE"] = mode
         env["LOG_LEVEL"] = logLevel
         env["ADMIN_ADDR"] = "127.0.0.1:0"
         env["ADMIN_TOKEN"] = adminToken

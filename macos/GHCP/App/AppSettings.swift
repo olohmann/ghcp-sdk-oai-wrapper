@@ -15,7 +15,6 @@ final class AppSettings {
             defaults.set(port, forKey: "port")
         }
     }
-    var mode: String { didSet { defaults.set(mode, forKey: "mode") } }
     var defaultModel: String { didSet { defaults.set(defaultModel, forKey: "defaultModel") } }
     var logLevel: String { didSet { defaults.set(logLevel, forKey: "logLevel") } }
     var notificationsEnabled: Bool { didSet { defaults.set(notificationsEnabled, forKey: "notificationsEnabled") } }
@@ -44,12 +43,11 @@ final class AppSettings {
     init() {
         defaults = UserDefaults.standard
         defaults.register(defaults: [
-            "port": 8080, "mode": "openai", "defaultModel": "", "logLevel": "info",
+            "port": 8080, "defaultModel": "", "logLevel": "info",
             "notificationsEnabled": false, "raycastEnabled": false,
         ])
         let storedPort = defaults.integer(forKey: "port")
         port = (1...65535).contains(storedPort) ? storedPort : 8080
-        mode = defaults.string(forKey: "mode") ?? "openai"
         defaultModel = defaults.string(forKey: "defaultModel") ?? ""
         logLevel = defaults.string(forKey: "logLevel") ?? "info"
         notificationsEnabled = defaults.bool(forKey: "notificationsEnabled")
@@ -62,7 +60,6 @@ final class AppSettings {
     init(sample: Void) {
         defaults = UserDefaults(suiteName: "io.lohmann.copilot-model-bridge.screenshots") ?? .standard
         port = 8080
-        mode = "openai"
         defaultModel = ""
         logLevel = "info"
         notificationsEnabled = true
@@ -72,13 +69,12 @@ final class AppSettings {
 
     /// The settings that require a server restart to take effect.
     var launchSignature: LaunchSignature {
-        LaunchSignature(port: port, mode: mode, defaultModel: defaultModel, logLevel: logLevel, apiKey: apiKey)
+        LaunchSignature(port: port, defaultModel: defaultModel, logLevel: logLevel, apiKey: apiKey)
     }
 }
 
 struct LaunchSignature: Equatable, Sendable {
     var port: Int
-    var mode: String
     var defaultModel: String
     var logLevel: String
     var apiKey: String

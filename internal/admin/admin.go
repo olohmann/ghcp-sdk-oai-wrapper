@@ -38,7 +38,47 @@ type Deps struct {
 	Health func(ctx context.Context, refresh bool) copilot.Health
 	// ParkedSessions returns the number of live parked tool sessions.
 	ParkedSessions func() int
-	Logger         *slog.Logger
+	// Catalog is the Copilot model catalog; nil disables the models
+	// endpoints.
+	Catalog Catalog
+	Logger  *slog.Logger
+}
+
+// Catalog is the Copilot model catalog.
+type Catalog interface {
+	ListAllModels(ctx context.Context) ([]copilot.Model, error)
+	ModelChanges() []copilot.ModelChange
+	RefreshModels(ctx context.Context) error
+}
+
+// Models is the GET /admin/v1/models response.
+type Models struct {
+	Models  []ModelInfo           `json:"models"`
+	Changes []copilot.ModelChange `json:"changes"`
+	// Error is set when the catalog could not be loaded.
+	Error string `json:"error,omitempty"`
+}
+
+// ModelInfo is a catalog model.
+type ModelInfo struct {
+	ID                string              `json:"id"`
+	Name              string              `json:"name"`
+	Vendor            string              `json:"vendor"`
+	Version           string              `json:"version,omitempty"`
+	Preview           bool                `json:"preview"`
+	Status            copilot.ModelStatus `json:"status"`
+	API               string              `json:"api,omitempty"`
+	Endpoints         []string            `json:"endpoints"`
+	ContextWindow     *int                `json:"context_window,omitempty"`
+	MaxPromptTokens   *int                `json:"max_prompt_tokens,omitempty"`
+	MaxOutputTokens   *int                `json:"max_output_tokens,omitempty"`
+	Vision            bool                `json:"vision"`
+	Tools             bool                `json:"tools"`
+	ParallelToolCalls bool                `json:"parallel_tool_calls"`
+	StructuredOutputs bool                `json:"structured_outputs"`
+	Files             bool                `json:"files"`
+	ReasoningEfforts  []string            `json:"reasoning_efforts"`
+	FirstSeen         time.Time           `json:"first_seen"`
 }
 
 // Status is the GET /admin/v1/status response.
@@ -107,6 +147,14 @@ func Handler(token string, d Deps) http.Handler {
 		writeJSON(w, d.Recorder.Stats())
 	})
 	mux.HandleFunc("GET /admin/v1/events", d.events)
+	if d.Catalog != nil {
+		mux.HandleFunc("GET /admin/v1/models", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, d.models(r.Context(), nil))
+		})
+		mux.HandleFunc("POST /admin/v1/models/refresh", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, d.models(r.Context(), d.Catalog.RefreshModels(r.Context())))
+		})
+	}
 
 	want := []byte("Bearer " + token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -137,6 +185,40 @@ func (d Deps) status(ctx context.Context, refresh bool) Status {
 		s.Health = d.Health(ctx, refresh)
 	}
 	return s
+}
+
+// models reports the catalog; refreshErr is the error of a refresh just
+// attempted, which takes precedence over the cached catalog.
+func (d Deps) models(ctx context.Context, refreshErr error) Models {
+	out := Models{Models: []ModelInfo{}, Changes: d.Catalog.ModelChanges()}
+	if out.Changes == nil {
+		out.Changes = []copilot.ModelChange{}
+	}
+	models, err := d.Catalog.ListAllModels(ctx)
+	if refreshErr != nil {
+		err = refreshErr
+	}
+	if err != nil {
+		out.Error = err.Error()
+		if e, ok := copilot.AsError(err); ok {
+			out.Error = e.Message
+		}
+	}
+	for _, m := range models {
+		efforts := m.ReasoningEfforts
+		if efforts == nil {
+			efforts = []string{}
+		}
+		out.Models = append(out.Models, ModelInfo{
+			ID: m.ID, Name: m.Name, Vendor: m.Vendor, Version: m.Version, Preview: m.Preview,
+			Status: m.Status, API: m.API(), Endpoints: m.Endpoints,
+			ContextWindow: m.ContextWindow, MaxPromptTokens: m.MaxPromptTokens, MaxOutputTokens: m.MaxOutputTokens,
+			Vision: m.Vision, Tools: m.ToolCalls, ParallelToolCalls: m.ParallelToolCalls,
+			StructuredOutputs: m.StructuredOutputs, Files: m.SupportsFiles(),
+			ReasoningEfforts: efforts, FirstSeen: m.FirstSeen,
+		})
+	}
+	return out
 }
 
 // events streams record lifecycle events as SSE ("data: <event json>") with

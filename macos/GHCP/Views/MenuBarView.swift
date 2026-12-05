@@ -42,14 +42,18 @@ struct MenuBarView: View {
                 }
                 Spacer()
                 if model.isRunning {
-                    Button {
-                        model.copy(model.baseURL.absoluteString)
+                    Menu {
+                        Button("Copy OpenAI Base URL (\(model.baseURL.absoluteString))") { model.copy(model.baseURL.absoluteString) }
+                        Button("Copy Ollama URL (\(model.ollamaURL.absoluteString))") { model.copy(model.ollamaURL.absoluteString) }
                     } label: {
                         Label(model.baseURL.absoluteString.replacingOccurrences(of: "http://", with: ""), systemImage: "doc.on.doc")
-                            .font(.caption.monospaced())
+                    } primaryAction: {
+                        model.copy(model.baseURL.absoluteString)
                     }
-                    .buttonStyle(.borderless)
-                    .help("Copy the OpenAI base URL")
+                    .font(.caption.monospaced())
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Copy the OpenAI base URL; click and hold for the Ollama URL")
                 }
             }
             if let h = model.status?.health {
@@ -157,6 +161,11 @@ struct MenuBarView: View {
                 Button("Start", systemImage: "play.fill") { model.startServer() }
             }
             Spacer()
+            Button("Models", systemImage: "square.stack.3d.up") {
+                openWindow(id: "models")
+                NSApp.activate()
+            }
+            .help("Browse Copilot models")
             Button("Activity", systemImage: "list.bullet.rectangle") {
                 openWindow(id: "activity")
                 NSApp.activate()
