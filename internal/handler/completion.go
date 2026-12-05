@@ -5,12 +5,9 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"sync"
 	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
-
-	wrapper "github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/metrics"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/oai"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/observe"
@@ -20,93 +17,58 @@ import (
 // configured.
 const defaultCompletionTimeout = 5 * time.Minute
 
-type completionState struct {
-	done chan struct{}
-	once sync.Once
-	mu   sync.Mutex
-	err  *copilot.SessionErrorData
+// usageOf converts Copilot usage; nil when none was reported.
+func usageOf(u *copilot.Usage) *oai.Usage {
+	if u == nil {
+		return nil
+	}
+	return &oai.Usage{
+		PromptTokens:            u.InputTokens,
+		CompletionTokens:        u.OutputTokens,
+		TotalTokens:             u.InputTokens + u.OutputTokens,
+		PromptTokensDetails:     &oai.PromptTokensDetails{CachedTokens: u.CacheReadTokens},
+		CompletionTokensDetails: &oai.CompletionTokensDetails{ReasoningTokens: u.ReasoningTokens},
+	}
 }
 
-func newCompletionState() *completionState {
-	return &completionState{done: make(chan struct{})}
+// classify maps a completion error to an HTTP status and OpenAI error.
+func classify(ctx context.Context, err error) (int, oai.ErrorDetail) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout, oai.ErrorDetail{
+			Message: "chat completion timed out", Type: "server_error", Code: oai.StringPtr("completion_timeout"),
+		}
+	}
+	if e, ok := copilot.AsError(err); ok {
+		status := e.Status
+		if status < 400 || status > 599 {
+			status = http.StatusBadGateway
+		}
+		detail := oai.ErrorDetail{Message: e.Message, Type: e.Type}
+		if detail.Type == "" {
+			detail.Type = "server_error"
+			if status < 500 {
+				detail.Type = "invalid_request_error"
+			}
+		}
+		if e.Code != "" {
+			detail.Code = oai.StringPtr(e.Code)
+		}
+		return status, detail
+	}
+	return http.StatusBadGateway, oai.ErrorDetail{Message: "Copilot request failed", Type: "server_error"}
 }
 
-func (s *completionState) finish() {
-	s.once.Do(func() { close(s.done) })
-}
-
-func (s *completionState) fail(event copilot.SessionEvent, err *copilot.SessionErrorData) {
-	if event.AgentID != nil && *event.AgentID != "" {
+// writeFailure reports a failed completion: as an HTTP error before the
+// stream started, otherwise as an SSE error event followed by [DONE].
+func writeFailure(ctx context.Context, w http.ResponseWriter, sse *oai.SSEWriter, err error, req *oai.ChatCompletionRequest, start time.Time, logger *slog.Logger) {
+	metrics.RecordCompletion(req.Model, req.Stream, "error", time.Since(start))
+	if errors.Is(ctx.Err(), context.Canceled) {
+		logger.Warn("client disconnected during completion", "elapsed", time.Since(start).String())
 		return
 	}
-	s.mu.Lock()
-	if s.err == nil {
-		s.err = err
-	}
-	s.mu.Unlock()
-	s.finish()
-}
-
-func (s *completionState) failed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.err != nil
-}
-
-func (s *completionState) failResponse(ctx context.Context, w http.ResponseWriter, sse *oai.SSEWriter, req *oai.ChatCompletionRequest, start time.Time, logger *slog.Logger) bool {
-	s.mu.Lock()
-	err := s.err
-	s.mu.Unlock()
-	if err != nil {
-		logger.Error("Copilot session failed", "error_type", err.ErrorType, "message", err.Message, "error_code", err.ErrorCode, "status_code", err.StatusCode)
-		metrics.RecordCompletion(req.Model, req.Stream, "error", time.Since(start))
-		message := "Copilot session failed (" + err.ErrorType + ")"
-		if err.Message != "" {
-			message = "Copilot session failed: " + err.Message
-		}
-		status := http.StatusInternalServerError
-		if err.StatusCode != nil && *err.StatusCode >= 400 && *err.StatusCode <= 599 {
-			status = int(*err.StatusCode)
-		}
-		detail := oai.ErrorDetail{Message: message, Type: "server_error", Code: err.ErrorCode}
-		if err.ProviderErrorType != nil && *err.ProviderErrorType != "" {
-			detail.Type = *err.ProviderErrorType
-		}
-		if detail.Code == nil {
-			detail.Code = err.ProviderErrorCode
-		}
-		writeCompletionError(ctx, w, sse, status, detail, logger)
-		return true
-	}
-	if ctx.Err() != nil {
-		logger.Warn("chat completion context ended", "cause", ctx.Err(), "elapsed", time.Since(start).String())
-		metrics.RecordCompletion(req.Model, req.Stream, "error", time.Since(start))
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			writeCompletionOperationError(ctx, w, sse, "", logger)
-		}
-		return true
-	}
-	return false
-}
-
-// RPC waits stay bounded without tying the parked agent loop to disconnects.
-func detachedCompletionContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(defaultCompletionTimeout)
-	}
-	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
-}
-
-func writeCompletionOperationError(ctx context.Context, w http.ResponseWriter, sse *oai.SSEWriter, message string, logger *slog.Logger) {
-	status := http.StatusInternalServerError
-	var code *string
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		status = http.StatusGatewayTimeout
-		message = "chat completion timed out"
-		code = oai.StringPtr("completion_timeout")
-	}
-	writeCompletionError(ctx, w, sse, status, oai.ErrorDetail{Message: message, Type: "server_error", Code: code}, logger)
+	status, detail := classify(ctx, err)
+	logger.Error("chat completion failed", "status", status, "error", err)
+	writeCompletionError(ctx, w, sse, status, detail, logger)
 }
 
 func writeCompletionError(ctx context.Context, w http.ResponseWriter, sse *oai.SSEWriter, status int, detail oai.ErrorDetail, logger *slog.Logger) {
@@ -125,38 +87,5 @@ func writeCompletionError(ctx context.Context, w http.ResponseWriter, sse *oai.S
 	}
 	if err := sse.WriteDone(); err != nil {
 		logger.Warn("failed to terminate SSE error response", "error", err)
-	}
-}
-
-// usageOf converts the usage Copilot reported for this request; nil when none
-// was reported.
-func usageOf(t *wrapper.UsageTracker) *oai.Usage {
-	u, ok := t.Usage()
-	if !ok {
-		return nil
-	}
-	return &oai.Usage{
-		PromptTokens:            u.InputTokens,
-		CompletionTokens:        u.OutputTokens,
-		TotalTokens:             u.InputTokens + u.OutputTokens,
-		PromptTokensDetails:     &oai.PromptTokensDetails{CachedTokens: u.CacheReadTokens},
-		CompletionTokensDetails: &oai.CompletionTokensDetails{ReasoningTokens: u.ReasoningTokens},
-	}
-}
-
-// usageChunk returns the final stream chunk requested by
-// stream_options.include_usage: empty choices plus the request's usage. It is
-// nil when usage was not requested or Copilot reported none.
-func usageChunk(req *oai.ChatCompletionRequest, id string, created int64, t *wrapper.UsageTracker) *oai.ChatCompletionChunk {
-	if req.StreamOptions == nil || !req.StreamOptions.IncludeUsage {
-		return nil
-	}
-	usage := usageOf(t)
-	if usage == nil {
-		return nil
-	}
-	return &oai.ChatCompletionChunk{
-		ID: id, Object: "chat.completion.chunk", Created: created, Model: req.Model,
-		Choices: []oai.Choice{}, Usage: usage,
 	}
 }

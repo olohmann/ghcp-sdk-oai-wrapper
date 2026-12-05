@@ -1,122 +1,282 @@
-package copilot
+package copilot_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"runtime"
+	"net/http"
+	"reflect"
+	"strings"
 	"testing"
-	"time"
 
-	sdk "github.com/github/copilot-sdk/go"
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot/copilottest"
 )
 
-func TestMain(m *testing.M) {
-	if marker := os.Getenv("GHCP_TEST_CLI_MARKER"); marker != "" {
-		if err := os.WriteFile(marker, []byte(os.Args[0]), 0600); err != nil {
-			os.Exit(2)
-		}
-		os.Exit(1)
+func body(t *testing.T, s string) map[string]json.RawMessage {
+	t.Helper()
+	var b map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(s), &b); err != nil {
+		t.Fatal(err)
 	}
-	os.Exit(m.Run())
+	return b
 }
 
-func TestClientStart_CLIPath(t *testing.T) {
-	executable, err := os.Executable()
+func collect(t *testing.T, s *copilot.Stream) []copilot.Chunk {
+	t.Helper()
+	defer s.Close()
+	var chunks []copilot.Chunk
+	for {
+		c, err := s.Recv()
+		if errors.Is(err, io.EOF) {
+			return chunks
+		}
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		chunks = append(chunks, c)
+	}
+}
+
+func TestChatCompletion_ChatRouteForwardsNatively(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("chat-model")}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.SSE(w,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":""}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":1}"}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":4}}}`,
+			"[DONE]")
+	})
+	stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t,
+		`{"model":"chat-model","messages":[{"role":"user","content":"hi"}],"temperature":0.2,"tool_choice":"auto","x_extension":{"a":1}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, explicit := range []bool{false, true} {
-		name := "PATH"
-		if explicit {
-			name = "explicit"
+	chunks := collect(t, stream)
+
+	req := srv.LastRequest(t)
+	if req.Path != "/chat/completions" || req.Body["stream"] != true || req.Body["temperature"] != 0.2 ||
+		req.Body["tool_choice"] != "auto" || req.Body["x_extension"] == nil {
+		t.Fatalf("request not forwarded natively: %+v", req)
+	}
+	if opts, _ := req.Body["stream_options"].(map[string]any); opts["include_usage"] != true {
+		t.Fatalf("usage not requested upstream: %v", req.Body)
+	}
+	want := []copilot.Chunk{
+		{ToolCalls: []copilot.ToolCallDelta{{Index: 0, ID: "call_1", Name: "lookup"}}},
+		{ToolCalls: []copilot.ToolCallDelta{{Index: 0, Arguments: `{"q":1}`}}},
+		{FinishReason: "tool_calls", Usage: &copilot.Usage{InputTokens: 10, OutputTokens: 3, CacheReadTokens: 4}},
+	}
+	if !reflect.DeepEqual(chunks, want) {
+		t.Fatalf("chunks = %+v", chunks)
+	}
+}
+
+func TestChatCompletion_ResponsesRoute(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ResponsesModel("resp-model")}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.SSE(w,
+			`{"type":"response.created","response":{}}`,
+			`{"type":"response.output_text.delta","output_index":0,"delta":"Checking"}`,
+			`{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call_9","name":"lookup","arguments":""}}`,
+			`{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"opaque-1","delta":"{\"q\":"}`,
+			`{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"opaque-2","delta":"2}"}`,
+			`{"type":"response.completed","response":{"usage":{"input_tokens":20,"output_tokens":7,"input_tokens_details":{"cached_tokens":5},"output_tokens_details":{"reasoning_tokens":2}}}}`)
+	})
+	stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t, `{
+		"model":"resp-model","reasoning_effort":"low","max_tokens":99,
+		"messages":[
+			{"role":"system","content":"Be brief."},
+			{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]},
+			{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+			{"role":"tool","tool_call_id":"call_1","content":"result"}],
+		"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+		"tool_choice":{"type":"function","function":{"name":"lookup"}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := collect(t, stream)
+
+	req := srv.LastRequest(t)
+	got, _ := json.Marshal(req.Body)
+	for _, want := range []string{
+		`"reasoning":{"effort":"low"}`, `"max_output_tokens":99`, `"store":false`,
+		`{"content":[{"text":"Be brief.","type":"input_text"}],"role":"system","type":"message"}`,
+		`{"detail":"auto","image_url":"data:image/png;base64,AAAA","type":"input_image"}`,
+		`{"arguments":"{}","call_id":"call_1","name":"lookup","type":"function_call"}`,
+		`{"call_id":"call_1","output":"result","type":"function_call_output"}`,
+		`"tools":[{"name":"lookup","parameters":{"type":"object"},"type":"function"}]`,
+		`"tool_choice":{"name":"lookup","type":"function"}`,
+	} {
+		if req.Path != "/responses" || !strings.Contains(string(got), want) {
+			t.Fatalf("%s request lacks %s:\n%s", req.Path, want, got)
 		}
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			cliName := "copilot"
-			if explicit {
-				cliName = "custom-copilot"
-			}
-			if runtime.GOOS == "windows" {
-				cliName += ".exe"
-			}
-			cli := filepath.Join(dir, cliName)
-			if err := os.Symlink(executable, cli); err != nil {
-				t.Fatal(err)
-			}
-			marker := filepath.Join(dir, "started")
-			t.Setenv("GHCP_TEST_CLI_MARKER", marker)
-			t.Setenv("PATH", dir)
-			t.Setenv("COPILOT_CLI_PATH", "")
-
-			cliPath := ""
-			if explicit {
-				cliPath = cli
-			}
-			client := NewClient(cliPath, "", "", slog.New(slog.NewTextHandler(io.Discard, nil)))
-			defer client.Stop()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := client.Start(ctx); err == nil {
-				t.Fatal("expected the test CLI to exit before completing the handshake")
-			}
-			started, err := os.ReadFile(marker)
-			if err != nil {
-				t.Fatalf("CLI was not started: %v", err)
-			}
-			want := "copilot"
-			if explicit {
-				want = cli
-			}
-			if string(started) != want {
-				t.Errorf("started %q, want %q", started, want)
-			}
-		})
+	}
+	want := []copilot.Chunk{
+		{Content: "Checking"},
+		{ToolCalls: []copilot.ToolCallDelta{{Index: 0, ID: "call_9", Name: "lookup"}}},
+		{ToolCalls: []copilot.ToolCallDelta{{Index: 0, Arguments: `{"q":`}}},
+		{ToolCalls: []copilot.ToolCallDelta{{Index: 0, Arguments: `2}`}}},
+		{FinishReason: "tool_calls", Usage: &copilot.Usage{InputTokens: 20, OutputTokens: 7, CacheReadTokens: 5, ReasoningTokens: 2}},
+	}
+	if !reflect.DeepEqual(chunks, want) {
+		t.Fatalf("chunks = %+v", chunks)
 	}
 }
 
-func TestClientStart_MissingCLI(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
-	t.Setenv("COPILOT_CLI_PATH", "")
-	client := NewClient("", "", "", slog.New(slog.NewTextHandler(io.Discard, nil)))
-	defer client.Stop()
-	if err := client.Start(context.Background()); !errors.Is(err, exec.ErrNotFound) {
-		t.Fatalf("expected a missing executable error, got %v", err)
+func TestChatCompletion_FilesUseMessagesAPI(t *testing.T) {
+	model := copilottest.Model{ID: "claude-like", Endpoints: []string{"/chat/completions", "/v1/messages"}}
+	srv := copilottest.NewServer(t, []copilottest.Model{model}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.SSE(w,
+			`{"type":"message_start","message":{"usage":{"input_tokens":30,"cache_read_input_tokens":10,"output_tokens":1}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Code: 42"}}`,
+			`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}}`,
+			`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
+			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}`,
+			`{"type":"message_stop"}`)
+	})
+	stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t, `{
+		"model":"claude-like","reasoning_effort":"high","stop":"END",
+		"messages":[
+			{"role":"system","content":"Be brief."},
+			{"role":"user","content":[{"type":"text","text":"read"},
+				{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERg==","filename":"a.pdf"}},
+				{"type":"file","file":{"file_data":"data:text/plain;base64,aGVsbG8=","filename":"b.txt"}}]}],
+		"tools":[{"type":"function","function":{"name":"lookup"}}],"parallel_tool_calls":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := collect(t, stream)
+
+	req := srv.LastRequest(t)
+	got, _ := json.Marshal(req.Body)
+	for _, want := range []string{
+		`"system":"Be brief."`, `"output_config":{"effort":"high"}`, `"stop_sequences":["END"]`, `"max_tokens":16000`,
+		`{"source":{"data":"JVBERg==","media_type":"application/pdf","type":"base64"},"title":"a.pdf","type":"document"}`,
+		`{"text":"\u003cfile name=\"b.txt\"\u003e\nhello\n\u003c/file\u003e","type":"text"}`,
+		`"tools":[{"input_schema":{"type":"object"},"name":"lookup"}]`,
+		`"tool_choice":{"disable_parallel_tool_use":true,"type":"auto"}`,
+	} {
+		if req.Path != "/v1/messages" || !strings.Contains(string(got), want) {
+			t.Fatalf("%s request lacks %s:\n%s", req.Path, want, got)
+		}
+	}
+	last := chunks[len(chunks)-1]
+	if chunks[0].Content != "Code: 42" || chunks[1].ToolCalls[0].ID != "toolu_1" || last.FinishReason != "tool_calls" ||
+		*last.Usage != (copilot.Usage{InputTokens: 40, OutputTokens: 9, CacheReadTokens: 10}) {
+		t.Fatalf("chunks = %+v", chunks)
 	}
 }
 
-func TestChatSessionConfig_ReasoningEffort(t *testing.T) {
-	client := &Client{workDir: t.TempDir()}
+func TestChatCompletion_Errors(t *testing.T) {
+	models := []copilottest.Model{copilottest.ChatModel("chat-model"), copilottest.ResponsesModel("resp-model")}
 	tests := []struct {
-		name      string
-		effort    string
-		streaming bool
-		tools     []sdk.Tool
+		name, body string
+		respond    http.HandlerFunc
+		status     int
+		code       string
 	}{
-		{name: "default"},
-		{name: "explicit with streaming tools", effort: "high", streaming: true, tools: []sdk.Tool{{Name: "lookup"}}},
+		{
+			name: "upstream rejection keeps status and code",
+			body: `{"model":"chat-model","messages":[{"role":"user","content":"hi"}]}`,
+			respond: func(w http.ResponseWriter, r *http.Request) {
+				copilottest.Error(w, http.StatusTooManyRequests, "rate_limited", "slow down")
+			},
+			status: http.StatusTooManyRequests, code: "rate_limited",
+		},
+		{
+			name:   "option without Responses equivalent",
+			body:   `{"model":"resp-model","presence_penalty":0.5,"messages":[{"role":"user","content":"hi"}]}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "more than one choice",
+			body:   `{"model":"chat-model","n":2,"messages":[{"role":"user","content":"hi"}]}`,
+			status: http.StatusBadRequest,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := client.chatSessionConfig("test-model", "system", tt.streaming, tt.tools, tt.effort)
-			if cfg.ReasoningEffort != tt.effort {
-				t.Errorf("SDK effort = %q, want %q", cfg.ReasoningEffort, tt.effort)
+			called := false
+			srv := copilottest.NewServer(t, models, func(w http.ResponseWriter, r *http.Request) {
+				called = true
+				tt.respond(w, r)
+			})
+			_, err := srv.Client(t).ChatCompletion(context.Background(), body(t, tt.body))
+			e, ok := copilot.AsError(err)
+			if !ok || e.Status != tt.status || e.Code != tt.code {
+				t.Fatalf("err = %v", err)
 			}
-			if cfg.Streaming == nil || *cfg.Streaming != tt.streaming {
-				t.Errorf("streaming not preserved: %v", cfg.Streaming)
+			if tt.respond == nil && called {
+				t.Fatal("rejected request reached Copilot")
 			}
-			if len(cfg.Tools) != len(tt.tools) || len(cfg.AvailableTools) != len(tt.tools) {
-				t.Fatalf("caller tools not preserved: %+v", cfg)
+		})
+	}
+}
+
+func TestStream_FailuresAreErrors(t *testing.T) {
+	for name, payloads := range map[string][]string{
+		"truncated":      {`{"choices":[{"index":0,"delta":{"content":"par"}}]}`},
+		"error event":    {`{"choices":[{"index":0,"delta":{"content":"par"}}]}`, `{"error":{"message":"boom","code":"upstream"}}`},
+		"invalid stream": {`not json`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("m")}, func(w http.ResponseWriter, r *http.Request) {
+				copilottest.SSE(w, payloads...)
+			})
+			stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
+			if err != nil {
+				t.Fatal(err)
 			}
-			for i, tool := range tt.tools {
-				if cfg.Tools[i].Name != tool.Name || cfg.AvailableTools[i] != tool.Name {
-					t.Errorf("caller tool %q not available", tool.Name)
+			defer stream.Close()
+			for {
+				_, err := stream.Recv()
+				if errors.Is(err, io.EOF) {
+					t.Fatal("failed stream ended successfully")
+				}
+				if err != nil {
+					if _, ok := copilot.AsError(err); !ok {
+						t.Fatalf("err = %T %v", err, err)
+					}
+					return
 				}
 			}
 		})
+	}
+}
+
+func TestListModelsAndHealth(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{{ID: "m", Endpoints: []string{"/chat/completions"}, Efforts: []string{"low", "high"}, Vision: true}}, nil)
+	c := srv.Client(t)
+	models, err := c.ListModels(context.Background())
+	if err != nil || len(models) != 1 || models[0].ID != "m" || !models[0].Vision ||
+		!reflect.DeepEqual(models[0].ReasoningEfforts, []string{"low", "high"}) || *models[0].ContextWindow != 1000 {
+		t.Fatalf("models = %+v, %v", models, err)
+	}
+	h := c.Health(context.Background(), false)
+	q := h.Quota["premium_interactions"]
+	if !h.Authenticated || h.Login != "test-user" || h.ModelCount != 1 || q.Entitlement != 300 || q.Used != 100 {
+		t.Fatalf("health = %+v", h)
+	}
+}
+
+func TestChatCompletion_InitiatorHeader(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("m")}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.SSE(w, copilottest.ChatText("ok", 1, 1)...)
+	})
+	c := srv.Client(t)
+	for last, want := range map[string]string{
+		`{"role":"user","content":"hi"}`:                         "user",
+		`{"role":"tool","tool_call_id":"call_1","content":"42"}`: "agent",
+	} {
+		stream, err := c.ChatCompletion(context.Background(), body(t, `{"model":"m","messages":[
+			{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},`+last+`]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		collect(t, stream)
+		if got := srv.LastRequest(t).Header.Get("X-Initiator"); got != want {
+			t.Errorf("last message %s: X-Initiator = %q, want %q", last, got, want)
+		}
 	}
 }

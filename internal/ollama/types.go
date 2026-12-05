@@ -24,6 +24,7 @@ type GenerateRequest struct {
 	Model   string   `json:"model"`
 	Prompt  string   `json:"prompt"`
 	System  string   `json:"system,omitempty"`
+	Images  []string `json:"images,omitempty"`
 	Stream  *bool    `json:"stream,omitempty"`
 	Options *Options `json:"options,omitempty"`
 	Format  string   `json:"format,omitempty"`
@@ -41,6 +42,8 @@ func (r *GenerateRequest) IsStreaming() bool {
 type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+	// Images are base64-encoded images attached to the message.
+	Images []string `json:"images,omitempty"`
 }
 
 // Options holds model parameters.

@@ -90,8 +90,12 @@ func main() {
 		adminListener = listenOrExit(cfg.AdminAddr, logger)
 	}
 
-	// Initialize Copilot SDK client
-	client := copilot.NewClient(cfg.CopilotCLIPath, cfg.GitHubToken, cfg.DefaultModel, logger)
+	client := copilot.NewClient(copilot.Options{
+		GitHubToken:  cfg.GitHubToken,
+		DefaultModel: cfg.DefaultModel,
+		Version:      version,
+		Logger:       logger,
+	})
 	if err := client.Start(context.Background()); err != nil {
 		logger.Error("failed to start Copilot client", "error", err)
 		os.Exit(1)
@@ -103,7 +107,6 @@ func main() {
 	mux.Handle("/metrics", promhttp.Handler())
 
 	var authExempt []string
-	var toolRegistry *handler.ToolSessionRegistry
 	ollamaOpts := ollama.HandlerOptions{CompletionTimeout: cfg.CompletionTimeout}
 	switch cfg.Mode {
 	case "ollama":
@@ -115,10 +118,8 @@ func main() {
 		mux.HandleFunc("/api/version", ollama.Version(version))
 		authExempt = []string{"/", "/api/version", "/metrics"}
 	default: // "openai"
-		toolRegistry = handler.NewToolSessionRegistry(cfg.ToolSessionTTL, cfg.ToolSessionMaxParked, client.ReleaseSession, logger)
-		toolRegistry.StartGC(context.Background())
 		mux.HandleFunc("/healthz", handler.Health())
-		mux.HandleFunc("/v1/chat/completions", handler.ChatCompletions(client, toolRegistry, logger, handler.Options{CompletionTimeout: cfg.CompletionTimeout, SSEKeepAlive: cfg.SSEKeepAlive}))
+		mux.HandleFunc("/v1/chat/completions", handler.ChatCompletions(client, logger, handler.Options{CompletionTimeout: cfg.CompletionTimeout, SSEKeepAlive: cfg.SSEKeepAlive}))
 		mux.HandleFunc("/v1/models", handler.Models(client, logger))
 		authExempt = []string{"/healthz", "/metrics"}
 	}
@@ -158,7 +159,7 @@ func main() {
 		adminSrv = &http.Server{
 			Handler: admin.Handler(cfg.AdminToken, admin.Deps{
 				Version: version, Mode: cfg.Mode, ListenAddr: listener.Addr().String(), StartedAt: startedAt,
-				Recorder: recorder, Health: client.Health, ParkedSessions: toolRegistry.Len, Logger: logger,
+				Recorder: recorder, Health: client.Health, Logger: logger,
 			}),
 			ReadHeaderTimeout: 10 * time.Second,
 			IdleTimeout:       120 * time.Second,
@@ -189,9 +190,6 @@ func main() {
 	}
 	if err := srv.Shutdown(ctx); err != nil {
 		logger.Error("server shutdown error", "error", err)
-	}
-	if toolRegistry != nil {
-		toolRegistry.Close()
 	}
 
 	logger.Info("server stopped")

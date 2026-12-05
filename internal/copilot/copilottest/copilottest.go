@@ -1,154 +1,156 @@
-// Package copilottest provides a minimal in-process fake of the Copilot
-// runtime for tests that need a real *copilot.Session without a model.
+// Package copilottest provides a fake Copilot HTTP API for tests.
 package copilottest
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
-	"strconv"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 )
 
-// Session returns a live session backed by a fake runtime. Every session.send
-// is acknowledged and followed by the given events, in order. With no events
-// the turn never completes, which simulates a stalled model.
-func Session(t testing.TB, events ...copilot.SessionEventData) *copilot.Session {
+// Model is a catalog entry of the fake API.
+type Model struct {
+	ID        string
+	Endpoints []string
+	Efforts   []string
+	Vision    bool
+}
+
+// ChatModel is a model served by /chat/completions.
+func ChatModel(id string) Model { return Model{ID: id, Endpoints: []string{"/chat/completions"}} }
+
+// ResponsesModel is a model served only by /responses.
+func ResponsesModel(id string) Model { return Model{ID: id, Endpoints: []string{"/responses"}} }
+
+// Request is a completion request received by the fake API.
+type Request struct {
+	Path   string
+	Header http.Header
+	Body   map[string]any
+}
+
+// Server is a fake Copilot API.
+type Server struct {
+	*httptest.Server
+	requests chan Request
+}
+
+// NewServer starts a fake API that lists models and answers POST
+// /chat/completions, /responses and /v1/messages with respond.
+func NewServer(t testing.TB, models []Model, respond http.HandlerFunc) *Server {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		conn, err := listener.Accept()
-		if err != nil {
-			return
+	s := &Server{requests: make(chan Request, 64)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /models", func(w http.ResponseWriter, r *http.Request) {
+		data := make([]map[string]any, 0, len(models))
+		for _, m := range models {
+			data = append(data, map[string]any{
+				"id": m.ID, "name": strings.ToUpper(m.ID), "vendor": "Test",
+				"model_picker_enabled": true, "supported_endpoints": m.Endpoints,
+				"capabilities": map[string]any{
+					"type":     "chat",
+					"limits":   map[string]any{"max_context_window_tokens": 1000},
+					"supports": map[string]any{"vision": m.Vision, "tool_calls": true, "reasoning_effort": m.Efforts},
+				},
+			})
 		}
-		defer conn.Close()
-		serve(t, conn, events)
-	}()
-	client := copilot.NewClient(&copilot.ClientOptions{
-		Connection: copilot.URIConnection{URL: listener.Addr().String()},
+		writeJSON(w, map[string]any{"data": data})
 	})
-	t.Cleanup(func() {
-		client.ForceStop()
-		listener.Close()
-		<-done
+	mux.HandleFunc("GET /copilot_internal/user", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{
+			"login": "test-user",
+			"quota_snapshots": map[string]any{
+				"premium_interactions": map[string]any{"entitlement": 300, "remaining": 200, "percent_remaining": 66.7},
+			},
+		})
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	session, err := client.CreateSession(ctx, &copilot.SessionConfig{
-		SessionID:           "test-session",
-		Model:               "test-model",
-		OnPermissionRequest: copilot.PermissionHandler.ApproveAll,
-	})
-	if err != nil {
-		t.Fatal(err)
+	completion := func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		data, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(data, &body); err != nil {
+			t.Errorf("invalid request body: %v", err)
+		}
+		select {
+		case s.requests <- Request{Path: r.URL.Path, Header: r.Header.Clone(), Body: body}:
+		default:
+		}
+		respond(w, r)
 	}
-	return session
+	mux.HandleFunc("POST /chat/completions", completion)
+	mux.HandleFunc("POST /responses", completion)
+	mux.HandleFunc("POST /v1/messages", completion)
+	s.Server = httptest.NewServer(mux)
+	t.Cleanup(s.Close)
+	return s
 }
 
-type rpcRequest struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-}
-
-func serve(t testing.TB, conn net.Conn, events []copilot.SessionEventData) {
-	reader := bufio.NewReader(conn)
-	write := func(v any) bool {
-		data, err := json.Marshal(v)
-		if err != nil {
-			t.Error(err)
-			return false
-		}
-		_, err = fmt.Fprintf(conn, "Content-Length: %d\r\n\r\n%s", len(data), data)
-		return err == nil
-	}
+// LastRequest returns the most recent completion request.
+func (s *Server) LastRequest(t testing.TB) Request {
+	t.Helper()
+	var last Request
 	for {
-		size := 0
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				return
+		select {
+		case r := <-s.requests:
+			last = r
+		default:
+			if last.Path == "" {
+				t.Fatal("no completion request received")
 			}
-			line = strings.TrimSpace(line)
-			if line == "" {
-				break
-			}
-			if value, ok := strings.CutPrefix(line, "Content-Length:"); ok {
-				if size, err = strconv.Atoi(strings.TrimSpace(value)); err != nil {
-					t.Error(err)
-					return
-				}
-			}
-		}
-		body := make([]byte, size)
-		if _, err := io.ReadFull(reader, body); err != nil {
-			return
-		}
-		var req rpcRequest
-		if err := json.Unmarshal(body, &req); err != nil {
-			t.Error(err)
-			return
-		}
-		if len(req.ID) == 0 {
-			continue
-		}
-		emit := func() (string, bool) {
-			terminal := ""
-			for i, data := range events {
-				event := copilot.SessionEvent{ID: fmt.Sprintf("event-%d", i), Timestamp: time.Now(), Data: data}
-				switch data.(type) {
-				case *copilot.SessionIdleData, *copilot.SessionErrorData:
-					terminal = event.ID
-				}
-				if !write(map[string]any{
-					"jsonrpc": "2.0", "method": "session.event",
-					"params": map[string]any{"sessionId": "test-session", "event": event},
-				}) {
-					return "", false
-				}
-			}
-			return terminal, true
-		}
-		result := any(map[string]any{})
-		switch req.Method {
-		case "connect":
-			result = map[string]any{"ok": true, "protocolVersion": 3, "version": "test"}
-		case "session.create":
-			result = map[string]any{"sessionId": "test-session"}
-		case "session.send":
-			result = map[string]any{"messageId": "test-message"}
-		case "session.sendAndWait":
-			// The completion RPC answers only once its terminal event exists.
-			terminal, ok := emit()
-			if !ok {
-				return
-			}
-			if terminal == "" {
-				continue // stalled turn: never answer
-			}
-			result = map[string]any{"completionEventId": terminal}
-		}
-		if !write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}) {
-			return
-		}
-		if req.Method == "session.send" {
-			if _, ok := emit(); !ok {
-				return
-			}
+			return last
 		}
 	}
 }
 
-// Int64 returns a pointer to v.
-func Int64(v int64) *int64 { return &v }
+// Client returns a started client for the fake API.
+func (s *Server) Client(t testing.TB) *copilot.Client {
+	t.Helper()
+	c := copilot.NewClient(copilot.Options{
+		GitHubToken: "test-token", DefaultModel: "test-model",
+		APIURL: s.URL, GitHubAPIURL: s.URL,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// SSE writes each payload as a Server-Sent Event.
+func SSE(w http.ResponseWriter, payloads ...string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	for _, p := range payloads {
+		fmt.Fprintf(w, "data: %s\n\n", p)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}
+}
+
+// ChatText returns /chat/completions stream payloads for a text answer with
+// usage, ending with [DONE].
+func ChatText(text string, prompt, completion int) []string {
+	return []string{
+		fmt.Sprintf(`{"choices":[{"index":0,"delta":{"role":"assistant","content":%q}}]}`, text),
+		fmt.Sprintf(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d}}`, prompt, completion, prompt+completion),
+		"[DONE]",
+	}
+}
+
+// Error writes an OpenAI-style error response.
+func Error(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": message, "code": code}})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}

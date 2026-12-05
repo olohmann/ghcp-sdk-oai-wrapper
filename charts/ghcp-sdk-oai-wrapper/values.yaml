@@ -22,7 +22,6 @@ serviceAccount:
 config:
   port: "8080"
   logLevel: "info"
-  copilotCliPath: ""
   # Model used when a request omits one. Empty uses the server default (claude-haiku-5.5).
   defaultModel: ""
 
@@ -30,7 +29,8 @@ config:
 # Set these via --set or a values file that is NOT committed to source control.
 secrets:
   # Required: A GitHub token with Copilot scope for headless authentication.
-  # Create a fine-grained PAT or classic PAT with the "copilot" scope.
+  # Use an OAuth token (e.g. from `gh auth token`) or a fine-grained PAT with the
+  # "Copilot Requests" permission; classic PATs are not accepted by Copilot.
   githubToken: ""
   # Optional: Bearer token clients must send to authenticate API requests.
   # Leave empty to disable API authentication.

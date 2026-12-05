@@ -2,10 +2,9 @@ package copilot
 
 import (
 	"context"
+	"net/url"
 	"sync"
 	"time"
-
-	"github.com/github/copilot-sdk/go/rpc"
 )
 
 // healthTimeout bounds a single health refresh.
@@ -21,29 +20,40 @@ type Quota struct {
 	ResetDate           *time.Time `json:"reset_date,omitempty"`
 }
 
-// Health is a snapshot of the Copilot runtime as seen by this server. Every
+// Health is a snapshot of the Copilot account as seen by this server. Every
 // field is best-effort: failures are reported in the error fields rather
 // than failing the snapshot.
 type Health struct {
-	CheckedAt       time.Time        `json:"checked_at"`
-	CLIVersion      string           `json:"cli_version,omitempty"`
-	ProtocolVersion int              `json:"protocol_version,omitempty"`
-	Authenticated   bool             `json:"authenticated"`
-	Login           string           `json:"login,omitempty"`
-	AuthType        string           `json:"auth_type,omitempty"`
-	Host            string           `json:"host,omitempty"`
-	AuthMessage     string           `json:"auth_message,omitempty"`
-	Quota           map[string]Quota `json:"quota,omitempty"`
-	ModelCount      int              `json:"model_count"`
-	StatusError     string           `json:"status_error,omitempty"`
-	AuthError       string           `json:"auth_error,omitempty"`
-	QuotaError      string           `json:"quota_error,omitempty"`
+	CheckedAt     time.Time        `json:"checked_at"`
+	Authenticated bool             `json:"authenticated"`
+	Login         string           `json:"login,omitempty"`
+	AuthType      string           `json:"auth_type,omitempty"`
+	Host          string           `json:"host,omitempty"`
+	Quota         map[string]Quota `json:"quota,omitempty"`
+	ModelCount    int              `json:"model_count"`
+	AuthError     string           `json:"auth_error,omitempty"`
 }
 
 type healthCache struct {
 	mu         sync.Mutex
 	snapshot   *Health
 	modelCount int
+}
+
+// copilotUser is the subset of GET /copilot_internal/user this server uses.
+type copilotUser struct {
+	Login     string `json:"login"`
+	Endpoints struct {
+		API string `json:"api"`
+	} `json:"endpoints"`
+	QuotaResetDateUTC *time.Time `json:"quota_reset_date_utc"`
+	QuotaSnapshots    map[string]struct {
+		Entitlement      float64 `json:"entitlement"`
+		Remaining        float64 `json:"remaining"`
+		PercentRemaining float64 `json:"percent_remaining"`
+		Unlimited        bool    `json:"unlimited"`
+		OverageCount     float64 `json:"overage_count"`
+	} `json:"quota_snapshots"`
 }
 
 // Health returns the cached health snapshot, refreshing it first when refresh
@@ -56,7 +66,8 @@ func (c *Client) Health(ctx context.Context, refresh bool) Health {
 		return h
 	}
 	c.health.mu.Unlock()
-	return c.refreshHealth(ctx)
+	h, _ := c.refreshHealth(ctx)
+	return h
 }
 
 // StartHealthMonitor refreshes the health snapshot every interval until ctx
@@ -65,56 +76,51 @@ func (c *Client) StartHealthMonitor(ctx context.Context, interval time.Duration)
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		c.refreshHealth(ctx)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				c.refreshHealth(ctx)
+				_, _ = c.refreshHealth(ctx)
 			}
 		}
 	}()
 }
 
-func (c *Client) refreshHealth(ctx context.Context) Health {
+// refreshHealth looks up the Copilot account, which also yields the
+// account's API endpoint and quota.
+func (c *Client) refreshHealth(ctx context.Context) (Health, error) {
 	// The result is cached, so a caller's cancellation must not poison it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), healthTimeout)
 	defer cancel()
-	h := Health{CheckedAt: time.Now()}
+	h := Health{CheckedAt: time.Now(), AuthType: c.tokens.source()}
 
-	if status, err := c.inner.GetStatus(ctx); err != nil {
-		h.StatusError = err.Error()
-	} else {
-		h.CLIVersion, h.ProtocolVersion = status.Version, status.ProtocolVersion
-	}
-
-	if auth, err := c.inner.GetAuthStatus(ctx); err != nil {
+	var user copilotUser
+	err := c.getGitHub(ctx, "/copilot_internal/user", &user)
+	if err != nil {
 		h.AuthError = err.Error()
 	} else {
-		h.Authenticated = auth.IsAuthenticated
-		h.Login = deref(auth.Login)
-		h.AuthType = deref(auth.AuthType)
-		h.Host = deref(auth.Host)
-		h.AuthMessage = deref(auth.StatusMessage)
-	}
-
-	if h.Authenticated && c.inner.RPC != nil && c.inner.RPC.Account != nil {
-		if q, err := c.inner.RPC.Account.GetQuota(ctx, &rpc.AccountGetQuotaRequest{}); err != nil {
-			h.QuotaError = err.Error()
-		} else if q != nil {
-			h.Quota = map[string]Quota{}
-			for name, s := range q.QuotaSnapshots {
-				h.Quota[name] = Quota{
-					Entitlement:         s.EntitlementRequests,
-					Used:                s.UsedRequests,
-					RemainingPercentage: s.RemainingPercentage,
-					Unlimited:           s.IsUnlimitedEntitlement,
-					Overage:             s.Overage,
-					ResetDate:           s.ResetDate,
-				}
+		h.Authenticated = true
+		h.Login = user.Login
+		c.setAPIBase(user.Endpoints.API)
+		h.Quota = map[string]Quota{}
+		for name, s := range user.QuotaSnapshots {
+			used := s.Entitlement - s.Remaining
+			if used < 0 || s.Unlimited {
+				used = 0
+			}
+			h.Quota[name] = Quota{
+				Entitlement:         int64(s.Entitlement),
+				Used:                int64(used),
+				RemainingPercentage: s.PercentRemaining,
+				Unlimited:           s.Unlimited,
+				Overage:             s.OverageCount,
+				ResetDate:           user.QuotaResetDateUTC,
 			}
 		}
+	}
+	if u, perr := url.Parse(c.apiBase()); perr == nil {
+		h.Host = u.Host
 	}
 
 	c.health.mu.Lock()
@@ -122,7 +128,7 @@ func (c *Client) refreshHealth(ctx context.Context) Health {
 	stored := h
 	c.health.snapshot = &stored
 	c.health.mu.Unlock()
-	return h
+	return h, err
 }
 
 func (c *Client) setModelCount(n int) {
@@ -132,11 +138,4 @@ func (c *Client) setModelCount(n int) {
 		c.health.snapshot.ModelCount = n
 	}
 	c.health.mu.Unlock()
-}
-
-func deref(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
 }

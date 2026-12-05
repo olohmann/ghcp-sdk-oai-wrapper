@@ -174,6 +174,8 @@ type Message struct {
 	Role    string         `json:"role"`
 	Content MessageContent `json:"content"`
 	Name    string         `json:"name,omitempty"`
+	// Refusal is set on assistant messages when the model refused.
+	Refusal *string `json:"refusal,omitempty"`
 	// ToolCalls is set on assistant messages that invoke tools.
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 	// ToolCallID links a role:"tool" message back to the originating tool call.
@@ -185,6 +187,7 @@ type Message struct {
 type DeltaMessage struct {
 	Role      string          `json:"role,omitempty"`
 	Content   *string         `json:"content,omitempty"`
+	Refusal   *string         `json:"refusal,omitempty"`
 	ToolCalls []ToolCallDelta `json:"tool_calls,omitempty"`
 }
 

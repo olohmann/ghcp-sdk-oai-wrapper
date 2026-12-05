@@ -24,12 +24,12 @@ make run            # Build and run the server
 
 ## Architecture
 
-Dual-mode HTTP server wrapping the GitHub Copilot SDK:
+Dual-mode HTTP server in front of Copilot's model API over HTTPS (this branch; `main` wraps the Copilot SDK):
 
 - `--mode openai` (default): OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/models`)
 - `--mode ollama`: Ollama-compatible endpoints (`/api/chat`, `/api/generate`, `/api/tags`, etc.)
 
-Both modes share the same Copilot SDK backend via `internal/copilot.Client.NewChatSession()`.
+Both modes share the same backend via `internal/copilot.Client.ChatCompletion()`, which forwards OpenAI Chat Completions bodies natively or translates them to `/responses` and `/v1/messages`. The server is stateless: clients send full history, including tool results.
 
 ### Package Isolation Rule
 
@@ -37,7 +37,7 @@ Both modes share the same Copilot SDK backend via `internal/copilot.Client.NewCh
 
 ## Key Conventions
 
-- Zero external frameworks (stdlib + Copilot SDK only)
+- Zero external frameworks (stdlib + Prometheus only)
 - Handlers are factory functions returning `http.HandlerFunc`
 - Structured logging with `log/slog` (JSON output)
 - Configuration via env vars; CLI flags (`--host`, `--port`, `--mode`, `--default-model`) override env vars
@@ -46,4 +46,5 @@ Both modes share the same Copilot SDK backend via `internal/copilot.Client.NewCh
 - macOS release is local, after the tag's release.yml run: `macos/scripts/release.sh X.Y.Z` (signs, notarizes, uploads DMG/zip/appcast, updates `olohmann/homebrew-tap`). Never ship a tag without running it, or Sparkle's latest appcast disappears. See `docs/macos-release.md`
 - Landing page: `site/` → GitHub Pages (`pages.yml`), domain copilot-model-bridge.lohmann.io; screenshots via `macos/scripts/render-screenshots.sh`
 - Requests without a `model` use `DEFAULT_MODEL` (default `claude-haiku-5.5`)
-- Docker runtime image: distroless `gcr.io/distroless/cc-debian13` (glibc required by the Copilot CLI native binary; Alpine/musl does NOT work). The CLI's native binary is extracted from `@github/copilot-linux-<arch>` at build time; the image has no Node.js, npm, or shell. Health checks use `/server --healthcheck`.
+- Copilot auth mirrors the Copilot CLI's identity (`Copilot-Integration-Id: copilot-developer-cli`); never impersonate other clients
+- Docker runtime image: distroless `gcr.io/distroless/cc-debian13` with only the static server binary (no Copilot CLI, Node.js, or shell); it needs `GITHUB_TOKEN`. Health checks use `/server --healthcheck`.

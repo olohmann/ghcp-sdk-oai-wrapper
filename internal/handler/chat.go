@@ -2,20 +2,16 @@ package handler
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
-	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
-
-	wrapper "github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/metrics"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/oai"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/observe"
@@ -24,10 +20,8 @@ import (
 const maxRequestBodySize = 50 * 1024 * 1024 // 50 MB
 
 type chatClient interface {
-	modelLister
 	ResolveModel(string) string
-	NewChatSessionWithTools(context.Context, string, string, bool, []copilot.Tool, string) (*copilot.Session, error)
-	ReleaseSession(*copilot.Session)
+	ChatCompletion(context.Context, map[string]json.RawMessage) (*copilot.Stream, error)
 }
 
 // Options tunes the chat completions handler. The zero value uses defaults.
@@ -41,10 +35,10 @@ type Options struct {
 }
 
 // ChatCompletions returns the handler for POST /v1/chat/completions. The
-// registry holds parked tool sessions for faithful OpenAI tool round-trips; it
-// may be nil when tool-calling is not needed (e.g. in tests exercising the
-// method guard).
-func ChatCompletions(client chatClient, registry *ToolSessionRegistry, logger *slog.Logger, opts Options) http.HandlerFunc {
+// request is forwarded to Copilot as-is apart from the resolved model, so
+// clients send the full conversation, including prior tool calls and results,
+// on every request.
+func ChatCompletions(client chatClient, logger *slog.Logger, opts Options) http.HandlerFunc {
 	budget := opts.CompletionTimeout
 	if budget <= 0 {
 		budget = defaultCompletionTimeout
@@ -55,15 +49,25 @@ func ChatCompletions(client chatClient, registry *ToolSessionRegistry, logger *s
 			return
 		}
 
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodySize))
+		if err != nil {
+			oai.WriteError(w, http.StatusBadRequest, "invalid request body: "+err.Error(), "invalid_request_error")
+			return
+		}
+		var body map[string]json.RawMessage
 		var req oai.ChatCompletionRequest
-		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(data, &body); err != nil {
+			oai.WriteError(w, http.StatusBadRequest, "invalid request body: "+err.Error(), "invalid_request_error")
+			return
+		}
+		if err := json.Unmarshal(data, &req); err != nil {
 			oai.WriteError(w, http.StatusBadRequest, "invalid request body: "+err.Error(), "invalid_request_error")
 			return
 		}
 
 		req.Model = client.ResolveModel(req.Model)
-		observe.From(r.Context()).SetRequest(req.Model, req.Stream, requestedReasoningEffort(&req))
+		tracker := observe.From(r.Context())
+		tracker.SetRequest(req.Model, req.Stream, requestedReasoningEffort(&req))
 		if req.Model == "" {
 			oai.WriteError(w, http.StatusBadRequest, "model is required", "invalid_request_error")
 			return
@@ -72,198 +76,110 @@ func ChatCompletions(client chatClient, registry *ToolSessionRegistry, logger *s
 			oai.WriteError(w, http.StatusBadRequest, "messages is required", "invalid_request_error")
 			return
 		}
+		if err := checkMessages(req.Messages); err != nil {
+			oai.WriteError(w, http.StatusBadRequest, err.Error(), "invalid_request_error")
+			return
+		}
+		body["model"], _ = json.Marshal(req.Model)
+		attachments := countAttachments(req.Messages)
+		metrics.RecordImageAttachments(attachments)
+		tracker.SetAttachments(attachments)
 
 		ctx, cancel := context.WithTimeout(r.Context(), budget)
 		defer cancel()
-		r = r.WithContext(ctx)
 
-		// Enrich logger with client identity for debugging disconnects
-		reqLogger := logger.With(
-			"remote_addr", r.RemoteAddr,
-			"user_agent", r.UserAgent(),
+		reqLogger := logger.With("remote_addr", r.RemoteAddr, "user_agent", r.UserAgent())
+		reqLogger.Info("chat completion request",
+			"model", req.Model,
+			"stream", req.Stream,
+			"messages", len(req.Messages),
+			"tools", len(req.Tools),
 		)
 
-		// Tool resume: trailing results echo the tool_call IDs minted in the
-		// latest round. Tool declarations need not be repeated on resume. We
-		// decode the parking token, resolve the pending call(s) on the same live
-		// session, and continue the original agent loop to its answer. A missing
-		// or expired parked session yields HTTP 409 (there is no replay fallback).
-		if hasToolResults(req.Messages) {
-			if req.Stream {
-				handleToolResumeStreaming(r.Context(), w, registry, &req, opts.SSEKeepAlive, reqLogger)
-			} else {
-				handleToolResumeNonStreaming(r.Context(), w, registry, &req, reqLogger)
-			}
-			return
-		}
-
-		if err := validateReasoningEffort(r.Context(), client, &req); err != nil {
-			if errors.Is(err, errInvalidReasoningEffort) {
-				oai.WriteError(w, http.StatusBadRequest, err.Error(), "invalid_request_error")
-			} else {
-				reqLogger.Error("failed to validate reasoning effort", "model", req.Model, "error", err)
-				oai.WriteError(w, http.StatusInternalServerError, "failed to validate reasoning effort", "server_error")
-			}
-			return
-		}
-
-		// New-turn tool emission: any historical results belong to completed
-		// rounds, so the model may respond with fresh tool_calls. This path
-		// registers declaration-only tools, intercepts the SDK's pending tool
-		// requests, and parks the live session for the follow-up turn.
-		if requestHasTools(&req) {
-			if req.Stream {
-				handleToolEmitStreaming(r.Context(), w, client, registry, &req, opts.SSEKeepAlive, reqLogger)
-			} else {
-				handleToolEmitNonStreaming(r.Context(), w, client, registry, &req, reqLogger)
-			}
-			return
-		}
-
 		if req.Stream {
-			handleStreaming(r.Context(), w, client, &req, opts.SSEKeepAlive, reqLogger)
+			handleStreaming(ctx, w, client, body, &req, opts.SSEKeepAlive, reqLogger)
 		} else {
-			handleNonStreaming(r.Context(), w, client, &req, reqLogger)
+			handleNonStreaming(ctx, w, client, body, &req, reqLogger)
 		}
 	}
 }
 
-// truncate returns the first n runes of s, appending "…" if truncated.
-func truncate(s string, n int) string {
-	runes := []rune(s)
-	if len(runes) <= n {
-		return s
-	}
-	return string(runes[:n]) + "…"
-}
-
-// buildPrompt concatenates user/assistant messages into a single prompt for the SDK.
-// The last user message becomes the prompt; prior messages provide conversation context.
-func buildPrompt(messages []oai.Message) string {
-	if len(messages) == 0 {
+func requestedReasoningEffort(req *oai.ChatCompletionRequest) string {
+	if req.ReasoningEffort == nil {
 		return ""
 	}
-
-	// If there's only one non-system message, use it directly.
-	var nonSystem []oai.Message
-	for _, m := range messages {
-		if m.Role != "system" {
-			nonSystem = append(nonSystem, m)
-		}
-	}
-
-	if len(nonSystem) == 1 {
-		return nonSystem[0].Content.TextContent()
-	}
-
-	// For multi-turn, format as a conversation prompt.
-	var sb strings.Builder
-	for _, m := range nonSystem {
-		sb.WriteString(fmt.Sprintf("[%s]: %s\n\n", m.Role, m.Content.TextContent()))
-	}
-	return sb.String()
+	return *req.ReasoningEffort
 }
 
-// extractSystemMessage returns the combined system messages.
-func extractSystemMessage(messages []oai.Message) string {
-	var parts []string
+// checkMessages rejects requests Copilot would reject with an unhelpful
+// error: tool results whose call is not in the request (earlier versions of
+// this server kept tool sessions alive between requests and accepted bare
+// tool results), and documents sent as image_url parts.
+func checkMessages(messages []oai.Message) error {
+	calls := map[string]bool{}
 	for _, m := range messages {
-		if m.Role == "system" {
-			parts = append(parts, m.Content.TextContent())
+		for _, tc := range m.ToolCalls {
+			calls[tc.ID] = true
+		}
+		if m.Role == "tool" && !calls[m.ToolCallID] {
+			return fmt.Errorf("tool message %s has no preceding assistant message with a matching tool_calls entry; send the full conversation history", m.ToolCallID)
+		}
+		for _, p := range m.Content.ImageParts() {
+			if mime, ok := strings.CutPrefix(p.ImageURL.URL, "data:"); ok && !strings.HasPrefix(mime, "image/") {
+				mime, _, _ = strings.Cut(mime, ";")
+				return fmt.Errorf("image_url parts must use an image/* MIME type (got %q); use a `file` content part for documents like PDFs", mime)
+			}
 		}
 	}
-	return strings.Join(parts, "\n")
+	return nil
 }
 
-func handleNonStreaming(ctx context.Context, w http.ResponseWriter, client chatClient, req *oai.ChatCompletionRequest, logger *slog.Logger) {
+func countAttachments(messages []oai.Message) int {
+	n := 0
+	for _, m := range messages {
+		n += len(m.Content.ImageParts()) + len(m.Content.FileParts())
+	}
+	return n
+}
+
+func handleNonStreaming(ctx context.Context, w http.ResponseWriter, client chatClient, body map[string]json.RawMessage, req *oai.ChatCompletionRequest, logger *slog.Logger) {
 	start := time.Now()
-	logger.Info("chat completion request",
-		"model", req.Model,
-		"stream", false,
-		"messages", len(req.Messages),
-	)
-
-	attachments, err := extractAttachments(req.Messages, logger)
+	stream, err := client.ChatCompletion(ctx, body)
 	if err != nil {
-		logger.Error("failed to extract attachments", "error", err)
-		metrics.RecordCompletion(req.Model, false, "error", time.Since(start))
-		oai.WriteError(w, http.StatusBadRequest, "failed to process attachments: "+err.Error(), "invalid_request_error")
+		writeFailure(ctx, w, nil, err, req, start, logger)
 		return
 	}
-	metrics.RecordImageAttachments(len(attachments))
-	observe.From(ctx).SetAttachments(len(attachments))
+	defer stream.Close()
 
-	prompt := buildPrompt(req.Messages)
-	session, err := createSession(ctx, client, req, false, nil)
-	if err != nil {
-		logger.Error("failed to create session", "error", err)
-		metrics.RecordCompletion(req.Model, false, "error", time.Since(start))
-		writeCompletionOperationError(ctx, w, nil, "failed to create session", logger)
-		return
-	}
-	defer client.ReleaseSession(session)
-	defer observe.WatchSession(observe.From(ctx), session)()
-	usage, stopUsage := wrapper.TrackUsage(session)
-	defer stopUsage()
-
-	reply, err := session.SendAndWait(ctx, copilot.MessageOptions{
-		Prompt:      prompt,
-		Attachments: attachments,
-	})
-	if err != nil {
-		logger.Error("failed to send message", "error", err)
-		metrics.RecordCompletion(req.Model, false, "error", time.Since(start))
-		writeCompletionOperationError(ctx, w, nil, "failed to get completion", logger)
-		return
-	}
-
-	content := ""
-	if reply != nil {
-		if d, ok := reply.Data.(*copilot.AssistantMessageData); ok {
-			content = d.Content
+	var acc accumulator
+	tracker := observe.From(ctx)
+	for {
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
 		}
-	}
-
-	completionID := oai.NewCompletionID()
-	resp := oai.ChatCompletionResponse{
-		ID:      completionID,
-		Object:  "chat.completion",
-		Created: oai.NowUnix(),
-		Model:   req.Model,
-		Choices: []oai.Choice{
-			{
-				Index: 0,
-				Message: &oai.Message{
-					Role:    "assistant",
-					Content: oai.NewTextContent(content),
-				},
-				FinishReason: oai.StringPtr("stop"),
-			},
-		},
-		Usage: usageOf(usage),
+		if err != nil {
+			writeFailure(ctx, w, nil, err, req, start, logger)
+			return
+		}
+		observeChunk(tracker, chunk)
+		acc.add(chunk)
 	}
 
 	metrics.RecordCompletion(req.Model, false, "success", time.Since(start))
-	oai.WriteJSON(w, http.StatusOK, resp)
+	oai.WriteJSON(w, http.StatusOK, acc.response(req.Model))
 }
 
-func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClient, req *oai.ChatCompletionRequest, keepAlive time.Duration, logger *slog.Logger) {
+func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClient, body map[string]json.RawMessage, req *oai.ChatCompletionRequest, keepAlive time.Duration, logger *slog.Logger) {
 	start := time.Now()
-	logger.Info("chat completion request",
-		"model", req.Model,
-		"stream", true,
-		"messages", len(req.Messages),
-	)
-
-	attachments, err := extractAttachments(req.Messages, logger)
+	// Copilot rejects invalid requests before streaming, so the client still
+	// gets a real HTTP status for them.
+	stream, err := client.ChatCompletion(ctx, body)
 	if err != nil {
-		logger.Error("failed to extract attachments", "error", err)
-		metrics.RecordCompletion(req.Model, true, "error", time.Since(start))
-		oai.WriteError(w, http.StatusBadRequest, "failed to process attachments: "+err.Error(), "invalid_request_error")
+		writeFailure(ctx, w, nil, err, req, start, logger)
 		return
 	}
-	metrics.RecordImageAttachments(len(attachments))
-	observe.From(ctx).SetAttachments(len(attachments))
+	defer stream.Close()
 
 	sse, err := oai.NewSSEWriter(w)
 	if err != nil {
@@ -274,247 +190,145 @@ func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClie
 	defer sse.Close()
 	sse.StartKeepAlive(keepAlive)
 
-	prompt := buildPrompt(req.Messages)
-	session, err := createSession(ctx, client, req, true, nil)
-	if err != nil {
-		logger.Error("failed to create session", "error", err)
-		metrics.RecordCompletion(req.Model, true, "error", time.Since(start))
-		writeCompletionOperationError(ctx, w, sse, "failed to create session", logger)
-		return
-	}
-	defer client.ReleaseSession(session)
-	defer observe.WatchSession(observe.From(ctx), session)()
-	usage, stopUsage := wrapper.TrackUsage(session)
-	defer stopUsage()
-
-	completionID := oai.NewCompletionID()
-	created := oai.NowUnix()
-
-	state := newCompletionState()
-	var gotDelta atomic.Bool
-	var writeErrors atomic.Int64
-
-	// Send the initial chunk with role
-	if err := sse.WriteEvent(oai.ChatCompletionChunk{
-		ID:      completionID,
-		Object:  "chat.completion.chunk",
-		Created: created,
-		Model:   req.Model,
-		Choices: []oai.Choice{
-			{
-				Index: 0,
-				Delta: &oai.DeltaMessage{Role: "assistant"},
-			},
-		},
-	}); err != nil {
-		writeErrors.Add(1)
-		logger.Debug("SSE write error (initial chunk)", "error", err)
-	}
-
-	unsubscribe := session.On(func(event copilot.SessionEvent) {
-		if state.failed() {
-			return
-		}
-		switch d := event.Data.(type) {
-		case *copilot.SessionErrorData:
-			state.fail(event, d)
-		case *copilot.AssistantMessageDeltaData:
-			gotDelta.Store(true)
-			if d.DeltaContent != "" {
-				delta := d.DeltaContent
-				if err := sse.WriteEvent(oai.ChatCompletionChunk{
-					ID:      completionID,
-					Object:  "chat.completion.chunk",
-					Created: created,
-					Model:   req.Model,
-					Choices: []oai.Choice{
-						{
-							Index: 0,
-							Delta: &oai.DeltaMessage{Content: &delta},
-						},
-					},
-				}); err != nil {
-					writeErrors.Add(1)
-					logger.Debug("SSE write error (delta)", "error", err)
-				}
-			}
-
-		case *copilot.AssistantMessageData:
-			// Only send the full message if we never received deltas (fallback)
-			if !gotDelta.Load() && d.Content != "" {
-				content := d.Content
-				if err := sse.WriteEvent(oai.ChatCompletionChunk{
-					ID:      completionID,
-					Object:  "chat.completion.chunk",
-					Created: created,
-					Model:   req.Model,
-					Choices: []oai.Choice{
-						{
-							Index: 0,
-							Delta: &oai.DeltaMessage{Content: &content},
-						},
-					},
-				}); err != nil {
-					writeErrors.Add(1)
-					logger.Debug("SSE write error (message)", "error", err)
-				}
-			}
-
-		case *copilot.SessionIdleData:
-			state.finish()
-		}
-	})
-	defer unsubscribe()
-
-	_, err = session.Send(ctx, copilot.MessageOptions{
-		Prompt:      prompt,
-		Attachments: attachments,
-	})
-	if err != nil {
-		if state.failResponse(ctx, w, sse, req, start, logger) {
-			return
-		}
-		logger.Error("failed to send message", "error", err)
-		metrics.RecordCompletion(req.Model, true, "error", time.Since(start))
-		writeCompletionOperationError(ctx, w, sse, "failed to get completion", logger)
-		return
-	}
-
-	// Wait for completion or context cancellation
-	select {
-	case <-state.done:
-		if state.failResponse(ctx, w, sse, req, start, logger) {
-			return
-		}
-		metrics.RecordCompletion(req.Model, true, "success", time.Since(start))
-		_ = sse.WriteEvent(oai.ChatCompletionChunk{
-			ID: completionID, Object: "chat.completion.chunk", Created: created, Model: req.Model,
-			Choices: []oai.Choice{{Index: 0, Delta: &oai.DeltaMessage{}, FinishReason: oai.StringPtr("stop")}},
-		})
-		if chunk := usageChunk(req, completionID, created, usage); chunk != nil {
-			_ = sse.WriteEvent(chunk)
-		}
-		_ = sse.WriteDone()
-	case <-ctx.Done():
-		state.failResponse(ctx, w, sse, req, start, logger.With("got_delta", gotDelta.Load(), "write_errors", writeErrors.Load()))
-	}
-}
-
-func createSession(ctx context.Context, client chatClient, req *oai.ChatCompletionRequest, streaming bool, tools []copilot.Tool) (*copilot.Session, error) {
-	sysMsg := extractSystemMessage(req.Messages)
-	return client.NewChatSessionWithTools(ctx, req.Model, sysMsg, streaming, tools, requestedReasoningEffort(req))
-}
-
-// extractAttachments scans all messages for `image_url` and `file` content
-// parts with inline data URIs and returns Copilot SDK blob attachments —
-// the SDK accepts base64 bytes plus a MIME type directly via
-// UserMessageAttachmentBlob, with no need to materialize files on disk.
-//
-// `image_url` parts only accept image/* MIME types — PDFs and other documents
-// must be sent as `file` parts (matching the official OpenAI API). `file`
-// parts accept any MIME the model can ingest. `file.file_id` references are
-// not proxied and return an error.
-func extractAttachments(messages []oai.Message, logger *slog.Logger) ([]copilot.Attachment, error) {
-	var attachments []copilot.Attachment
-
-	for _, msg := range messages {
-		// image_url parts: images only.
-		for _, img := range msg.Content.ImageParts() {
-			url := img.ImageURL.URL
-
-			if !strings.HasPrefix(url, "data:") {
-				logger.Warn("skipping non-data image URL (not supported)", "url", truncate(url, 60))
-				continue
-			}
-
-			mimeType, data, err := parseDataURI(url)
-			if err != nil {
-				return nil, fmt.Errorf("invalid image_url data URI: %w", err)
-			}
-			if !strings.HasPrefix(mimeType, "image/") {
-				return nil, fmt.Errorf("image_url parts must use an image/* MIME type (got %q); use a `file` content part for documents like PDFs", mimeType)
-			}
-
-			attachments = append(attachments, &copilot.AttachmentBlob{
-				Data:     copilot.String(base64.StdEncoding.EncodeToString(data)),
-				MIMEType: mimeType,
-			})
-			logger.Info("extracted attachment",
-				"kind", "image",
-				"mime", mimeType,
-				"size", len(data),
-			)
-		}
-
-		// file parts: any MIME, caller-supplied filename preferred.
-		for _, fp := range msg.Content.FileParts() {
-			file := fp.File
-			if file.FileID != "" {
-				return nil, fmt.Errorf("file.file_id is not supported by this server; embed the file inline via file.file_data as a `data:<mime>;base64,...` URI")
-			}
-			if file.FileData == "" {
-				return nil, fmt.Errorf("file part requires file.file_data (a `data:<mime>;base64,...` URI)")
-			}
-			if !strings.HasPrefix(file.FileData, "data:") {
-				return nil, fmt.Errorf("file.file_data must be a `data:<mime>;base64,...` URI")
-			}
-
-			mimeType, data, err := parseDataURI(file.FileData)
-			if err != nil {
-				return nil, fmt.Errorf("invalid file.file_data URI: %w", err)
-			}
-			if mimeType == "" {
-				return nil, fmt.Errorf("file.file_data data URI is missing its MIME type")
-			}
-
-			blob := &copilot.AttachmentBlob{
-				Data:     copilot.String(base64.StdEncoding.EncodeToString(data)),
-				MIMEType: mimeType,
-			}
-			if file.Filename != "" {
-				dn := filepath.Base(file.Filename)
-				blob.DisplayName = &dn
-			}
-			attachments = append(attachments, blob)
-			logger.Info("extracted attachment",
-				"kind", "file",
-				"mime", mimeType,
-				"size", len(data),
-				"filename", file.Filename,
-			)
+	id, created := oai.NewCompletionID(), oai.NowUnix()
+	chunkOf := func(delta *oai.DeltaMessage, finish *string) oai.ChatCompletionChunk {
+		return oai.ChatCompletionChunk{
+			ID: id, Object: "chat.completion.chunk", Created: created, Model: req.Model,
+			Choices: []oai.Choice{{Index: 0, Delta: delta, FinishReason: finish}},
 		}
 	}
-
-	return attachments, nil
-}
-
-// parseDataURI parses a data URI (data:<mediatype>;base64,<data>) and returns
-// the MIME type and decoded bytes. Returns an error for non-base64 or invalid URIs.
-func parseDataURI(uri string) (mimeType string, data []byte, err error) {
-	if !strings.HasPrefix(uri, "data:") {
-		return "", nil, fmt.Errorf("not a data URI")
+	write := func(v any) {
+		if err := sse.WriteEvent(v); err != nil {
+			logger.Debug("SSE write error", "error", err)
+		}
 	}
-	// data:<mediatype>;base64,<data>
-	rest := uri[len("data:"):]
-	semicolon := strings.Index(rest, ";")
-	if semicolon < 0 {
-		return "", nil, fmt.Errorf("invalid data URI: missing semicolon")
-	}
-	mimeType = rest[:semicolon]
+	write(chunkOf(&oai.DeltaMessage{Role: "assistant"}, nil))
 
-	after := rest[semicolon+1:]
-	if !strings.HasPrefix(after, "base64,") {
-		return "", nil, fmt.Errorf("unsupported data URI encoding (expected base64)")
-	}
-
-	b64 := after[len("base64,"):]
-	data, err = base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		// Retry with RawStdEncoding for unpadded base64.
-		data, err = base64.RawStdEncoding.DecodeString(b64)
+	tracker := observe.From(ctx)
+	var usage *copilot.Usage
+	for {
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
 		if err != nil {
-			return "", nil, fmt.Errorf("failed to decode base64: %w", err)
+			writeFailure(ctx, w, sse, err, req, start, logger)
+			return
+		}
+		observeChunk(tracker, chunk)
+		if delta := deltaOf(chunk); delta != nil {
+			write(chunkOf(delta, nil))
+		}
+		if chunk.FinishReason != "" {
+			write(chunkOf(&oai.DeltaMessage{}, oai.StringPtr(chunk.FinishReason)))
+		}
+		if chunk.Usage != nil {
+			usage = chunk.Usage
 		}
 	}
-	return mimeType, data, nil
+	if req.StreamOptions != nil && req.StreamOptions.IncludeUsage && usage != nil {
+		write(oai.ChatCompletionChunk{
+			ID: id, Object: "chat.completion.chunk", Created: created, Model: req.Model,
+			Choices: []oai.Choice{}, Usage: usageOf(usage),
+		})
+	}
+	metrics.RecordCompletion(req.Model, true, "success", time.Since(start))
+	if err := sse.WriteDone(); err != nil {
+		logger.Debug("SSE write error", "error", err)
+	}
+}
+
+// deltaOf converts a chunk's content and tool-call fragments; nil when it
+// carries none.
+func deltaOf(c copilot.Chunk) *oai.DeltaMessage {
+	if c.Content == "" && c.Refusal == "" && len(c.ToolCalls) == 0 {
+		return nil
+	}
+	d := &oai.DeltaMessage{}
+	if c.Content != "" {
+		d.Content = &c.Content
+	}
+	if c.Refusal != "" {
+		d.Refusal = &c.Refusal
+	}
+	for _, tc := range c.ToolCalls {
+		td := oai.ToolCallDelta{Index: tc.Index, ID: tc.ID, Function: &oai.FunctionCallDelta{Name: tc.Name, Arguments: tc.Arguments}}
+		if tc.ID != "" {
+			td.Type = "function"
+		}
+		d.ToolCalls = append(d.ToolCalls, td)
+	}
+	return d
+}
+
+// observeChunk records first-token timing, tool names and usage. It never
+// records content or arguments.
+func observeChunk(t *observe.Tracker, c copilot.Chunk) {
+	if c.Content != "" || c.Refusal != "" || len(c.ToolCalls) > 0 {
+		t.FirstToken()
+	}
+	for _, tc := range c.ToolCalls {
+		if tc.Name != "" {
+			t.ToolCall(tc.Name)
+		}
+	}
+	if u := c.Usage; u != nil {
+		t.AddUsage(observe.Usage{
+			InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+			CacheReadTokens: u.CacheReadTokens, ReasoningTokens: u.ReasoningTokens,
+		})
+	}
+}
+
+// accumulator assembles streamed chunks into one response.
+type accumulator struct {
+	content []byte
+	refusal []byte
+	calls   []oai.ToolCall
+	finish  string
+	usage   *copilot.Usage
+}
+
+func (a *accumulator) add(c copilot.Chunk) {
+	a.content = append(a.content, c.Content...)
+	a.refusal = append(a.refusal, c.Refusal...)
+	for _, tc := range c.ToolCalls {
+		if tc.Index < 0 || tc.Index > 255 {
+			continue
+		}
+		for len(a.calls) <= tc.Index {
+			a.calls = append(a.calls, oai.ToolCall{Type: "function"})
+		}
+		call := &a.calls[tc.Index]
+		if tc.ID != "" {
+			call.ID = tc.ID
+		}
+		if tc.Name != "" {
+			call.Function.Name = tc.Name
+		}
+		call.Function.Arguments += tc.Arguments
+	}
+	if c.FinishReason != "" {
+		a.finish = c.FinishReason
+	}
+	if c.Usage != nil {
+		a.usage = c.Usage
+	}
+}
+
+func (a *accumulator) response(model string) oai.ChatCompletionResponse {
+	finish := a.finish
+	if finish == "" {
+		finish = "stop"
+	}
+	msg := &oai.Message{Role: "assistant", Content: oai.NewTextContent(string(a.content)), ToolCalls: a.calls}
+	if len(a.refusal) > 0 {
+		refusal := string(a.refusal)
+		msg.Refusal = &refusal
+	}
+	return oai.ChatCompletionResponse{
+		ID: oai.NewCompletionID(), Object: "chat.completion", Created: oai.NowUnix(), Model: model,
+		Choices: []oai.Choice{{Index: 0, Message: msg, FinishReason: oai.StringPtr(finish)}},
+		Usage:   usageOf(a.usage),
+	}
 }

@@ -26,7 +26,7 @@ uninstall: ## Remove from ~/.local/bin
 test: ## Run unit tests
 	go test ./...
 
-test-e2e: build ## Run end-to-end integration tests (requires Copilot CLI)
+test-e2e: build ## Run end-to-end integration tests (requires GITHUB_TOKEN or gh auth login)
 	go test -tags e2e -v -timeout 10m ./test/e2e/
 
 vet: ## Run go vet

@@ -10,6 +10,3 @@ data:
   {{- if .Values.config.defaultModel }}
   DEFAULT_MODEL: {{ .Values.config.defaultModel | quote }}
   {{- end }}
-  {{- if .Values.config.copilotCliPath }}
-  COPILOT_CLI_PATH: {{ .Values.config.copilotCliPath | quote }}
-  {{- end }}

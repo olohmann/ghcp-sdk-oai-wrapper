@@ -34,7 +34,7 @@ All responses are JSON. Timestamps use RFC 3339.
 
 | Method and path | Description |
 |---|---|
-| `GET /admin/v1/status` | Version, mode, listen address, PID, uptime, parked tool sessions, in-flight count, and Copilot health |
+| `GET /admin/v1/status` | Version, mode, listen address, PID, uptime, in-flight count, and Copilot health (`parked_sessions` is always `0`; the server keeps no tool sessions) |
 | `POST /admin/v1/health/refresh` | Same as `status`, but refreshes Copilot health first |
 | `GET /admin/v1/requests?limit=N` | Recent request records, newest first, in-flight requests included. Default 100, maximum 500 |
 | `GET /admin/v1/stats` | Totals, per-model aggregates (requests, errors, tool rounds, p50/p95 latency, usage), and per-client counts |
@@ -69,8 +69,8 @@ All responses are JSON. Timestamps use RFC 3339.
 |---|---|
 | `in_flight` | The request is still running |
 | `success` | The request completed normally |
-| `tool_calls` | The model called tools and the session is parked, waiting for results |
-| `error` | An SDK error was reported, or the response status was 4xx/5xx |
+| `tool_calls` | The model called tools; the client runs them and sends the results in a new request |
+| `error` | Copilot reported an error, or the response status was 4xx/5xx |
 | `timeout` | The completion budget (`COMPLETION_TIMEOUT`, five minutes by default) expired (HTTP 504) |
 | `cancelled` | The client disconnected before the request finished |
 

@@ -89,8 +89,6 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm ghcp-sdk-oai-wrapper:ci --version
-          # The native Copilot CLI must run on the distroless glibc base.
-          docker run --rm --entrypoint /usr/local/bin/copilot ghcp-sdk-oai-wrapper:ci --version
           docker run -d --name smoke -e GITHUB_TOKEN=ci-smoke-invalid ghcp-sdk-oai-wrapper:ci
           trap 'docker logs smoke || true; docker rm -f smoke >/dev/null 2>&1 || true' EXIT
           for _ in $(seq 1 60); do

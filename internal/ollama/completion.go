@@ -2,28 +2,32 @@ package ollama
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
-
-	copilot "github.com/github/copilot-sdk/go"
 
 	wrapper "github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/metrics"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/observe"
 )
 
+const maxRequestBodySize = 50 * 1024 * 1024 // 50 MB
+
 // defaultCompletionTimeout is the total budget of one request when none is
 // configured.
 const defaultCompletionTimeout = 5 * time.Minute
 
-// HandlerOptions tunes the Ollama chat and generate handlers. The zero value uses
-// defaults.
+// HandlerOptions tunes the Ollama chat and generate handlers. The zero value
+// uses defaults.
 type HandlerOptions struct {
-	// CompletionTimeout is the total budget of one request, including session
-	// setup; values <= 0 use five minutes.
+	// CompletionTimeout is the total budget of one request; values <= 0 use
+	// five minutes.
 	CompletionTimeout time.Duration
 }
 
@@ -37,147 +41,151 @@ func (o HandlerOptions) budget() time.Duration {
 // chatClient is the part of the Copilot client the handlers use.
 type chatClient interface {
 	ResolveModel(string) string
-	NewChatSession(ctx context.Context, model, systemMessage string, streaming bool) (*copilot.Session, error)
-	ReleaseSession(*copilot.Session)
+	ChatCompletion(context.Context, map[string]json.RawMessage) (*wrapper.Stream, error)
 }
 
-// completion is the result of one prompt.
+// completion is the result of one request.
 type completion struct {
-	content  string
-	usage    wrapper.Usage
-	hasUsage bool
+	content string
+	finish  string
+	usage   *wrapper.Usage
 }
 
-// sessionError is a failure reported by the Copilot session.
-type sessionError struct{ data *copilot.SessionErrorData }
-
-func (e *sessionError) Error() string {
-	if e.data.Message != "" {
-		return "Copilot session failed: " + e.data.Message
+// doneReason maps the finish reason to Ollama's done_reason.
+func (c completion) doneReason() string {
+	if c.finish == "length" {
+		return "length"
 	}
-	return "Copilot session failed (" + e.data.ErrorType + ")"
+	return "stop"
 }
 
-// operationError hides an internal error behind a fixed client message.
-type operationError struct {
-	message string
-	err     error
+// evalCounts returns Ollama's prompt and output token counts; zero (omitted)
+// when Copilot reported no usage.
+func (c completion) evalCounts() (prompt, eval int) {
+	if c.usage == nil {
+		return 0, 0
+	}
+	return int(c.usage.InputTokens), int(c.usage.OutputTokens)
 }
 
-func (e *operationError) Error() string { return e.message + ": " + e.err.Error() }
-func (e *operationError) Unwrap() error { return e.err }
+// requestBody builds the Copilot chat completion request for an Ollama
+// request: messages map one-to-one; options map to their OpenAI equivalents.
+func requestBody(model string, messages []Message, opts *Options, format string) map[string]any {
+	msgs := make([]map[string]any, 0, len(messages))
+	for _, m := range messages {
+		msgs = append(msgs, map[string]any{"role": m.Role, "content": messageContent(m)})
+	}
+	body := map[string]any{"model": model, "messages": msgs}
+	if opts != nil {
+		if opts.Temperature != nil {
+			body["temperature"] = *opts.Temperature
+		}
+		if opts.TopP != nil {
+			body["top_p"] = *opts.TopP
+		}
+		if opts.NumPredict != nil && *opts.NumPredict > 0 {
+			body["max_tokens"] = *opts.NumPredict
+		}
+		if len(opts.Stop) > 0 {
+			body["stop"] = opts.Stop
+		}
+	}
+	if format == "json" {
+		body["response_format"] = map[string]string{"type": "json_object"}
+	}
+	return body
+}
 
-// complete runs prompt on a fresh session bounded by ctx. onDelta, when
-// non-nil, selects a streaming session and receives text as it arrives.
-func complete(ctx context.Context, client chatClient, model, system, prompt string, onDelta func(string)) (completion, error) {
-	session, err := client.NewChatSession(ctx, model, system, onDelta != nil)
+// messageContent returns the text, or content parts when the message carries
+// base64 images.
+func messageContent(m Message) any {
+	if len(m.Images) == 0 {
+		return m.Content
+	}
+	parts := []map[string]any{}
+	if m.Content != "" {
+		parts = append(parts, map[string]any{"type": "text", "text": m.Content})
+	}
+	for _, img := range m.Images {
+		mime := "image/png"
+		if data, err := base64.StdEncoding.DecodeString(img); err == nil {
+			mime = http.DetectContentType(data)
+		}
+		parts = append(parts, map[string]any{
+			"type": "image_url", "image_url": map[string]string{"url": "data:" + mime + ";base64," + img},
+		})
+	}
+	return parts
+}
+
+// complete runs a chat completion. onDelta, when non-nil, receives text as it
+// arrives.
+func complete(ctx context.Context, client chatClient, body map[string]any, onDelta func(string)) (completion, error) {
+	raw := make(map[string]json.RawMessage, len(body))
+	for k, v := range body {
+		data, err := json.Marshal(v)
+		if err != nil {
+			return completion{}, err
+		}
+		raw[k] = data
+	}
+	stream, err := client.ChatCompletion(ctx, raw)
 	if err != nil {
-		return completion{}, &operationError{"failed to create session", err}
+		return completion{}, err
 	}
-	defer client.ReleaseSession(session)
-	defer observe.WatchSession(observe.From(ctx), session)()
-	usage, stopUsage := wrapper.TrackUsage(session)
-	defer stopUsage()
+	defer stream.Close()
 
-	var (
-		mu       sync.Mutex
-		content  string
-		gotDelta bool
-		failure  *copilot.SessionErrorData
-		once     sync.Once
-		done     = make(chan struct{})
-	)
-	finish := func() { once.Do(func() { close(done) }) }
-	failed := func() *copilot.SessionErrorData {
-		mu.Lock()
-		defer mu.Unlock()
-		return failure
-	}
-	unsubscribe := session.On(func(event copilot.SessionEvent) {
-		switch d := event.Data.(type) {
-		case *copilot.SessionErrorData:
-			if event.AgentID != nil && *event.AgentID != "" {
-				return
-			}
-			mu.Lock()
-			if failure == nil {
-				failure = d
-			}
-			mu.Unlock()
-			finish()
-		case *copilot.AssistantMessageDeltaData:
-			if d.DeltaContent == "" {
-				return
-			}
-			mu.Lock()
-			skip := failure != nil
-			gotDelta = true
-			mu.Unlock()
-			if !skip && onDelta != nil {
-				onDelta(d.DeltaContent)
-			}
-		case *copilot.AssistantMessageData:
-			if d.Content == "" {
-				return
-			}
-			mu.Lock()
-			content = d.Content
-			fallback := !gotDelta && failure == nil
-			mu.Unlock()
-			// Without deltas, the full message is the only streamed text.
-			if fallback && onDelta != nil {
-				onDelta(d.Content)
-			}
-		case *copilot.SessionIdleData:
-			finish()
+	tracker := observe.From(ctx)
+	var result completion
+	var content strings.Builder
+	for {
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
 		}
-	})
-	defer unsubscribe()
-
-	if _, err := session.Send(ctx, copilot.MessageOptions{Prompt: prompt}); err != nil {
-		if f := failed(); f != nil {
-			return completion{}, &sessionError{f}
+		if err != nil {
+			return completion{}, err
 		}
-		return completion{}, &operationError{"failed to get completion", err}
+		if text := chunk.Content + chunk.Refusal; text != "" {
+			tracker.FirstToken()
+			content.WriteString(text)
+			if onDelta != nil {
+				onDelta(text)
+			}
+		}
+		if chunk.FinishReason != "" {
+			result.finish = chunk.FinishReason
+		}
+		if u := chunk.Usage; u != nil {
+			result.usage = u
+			tracker.AddUsage(observe.Usage{
+				InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
+				CacheReadTokens: u.CacheReadTokens, ReasoningTokens: u.ReasoningTokens,
+			})
+		}
 	}
-	select {
-	case <-done:
-	case <-ctx.Done():
-		return completion{}, ctx.Err()
-	}
-	if f := failed(); f != nil {
-		return completion{}, &sessionError{f}
-	}
-	mu.Lock()
-	result := completion{content: content}
-	mu.Unlock()
-	result.usage, result.hasUsage = usage.Usage()
+	result.content = content.String()
 	return result, nil
 }
 
 // classify maps a completion error to an HTTP status, client message and
 // error type for activity tracking.
 func classify(ctx context.Context, err error) (status int, message, errType string) {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 		return http.StatusGatewayTimeout, "chat completion timed out", "completion_timeout"
 	}
-	var se *sessionError
-	if errors.As(err, &se) {
-		status = http.StatusInternalServerError
-		if c := se.data.StatusCode; c != nil && *c >= 400 && *c <= 599 {
-			status = int(*c)
+	if e, ok := wrapper.AsError(err); ok {
+		status = e.Status
+		if status < 400 || status > 599 {
+			status = http.StatusBadGateway
 		}
-		errType = se.data.ErrorType
-		if se.data.ErrorCode != nil && *se.data.ErrorCode != "" {
-			errType = *se.data.ErrorCode
+		errType = e.Code
+		if errType == "" {
+			errType = e.Type
 		}
-		return status, se.Error(), errType
+		return status, e.Message, errType
 	}
-	var oe *operationError
-	if errors.As(err, &oe) {
-		return http.StatusInternalServerError, oe.message, "server_error"
-	}
-	return http.StatusInternalServerError, "failed to get completion", "server_error"
+	return http.StatusBadGateway, "Copilot request failed", "server_error"
 }
 
 // stream writes NDJSON lines. Response headers are sent with the first line,
@@ -240,7 +248,7 @@ func (s *stream) fail(v any) bool {
 	return true
 }
 
-// close stops all writes; SDK callbacks may still fire after a handler returns.
+// close stops all writes.
 func (s *stream) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -255,7 +263,7 @@ func (s *stream) close() {
 func writeFailure(ctx context.Context, w http.ResponseWriter, s *stream, err error, model string, streaming bool, start time.Time, logger *slog.Logger) {
 	metrics.RecordCompletion(model, streaming, "error", time.Since(start))
 	if errors.Is(ctx.Err(), context.Canceled) {
-		logger.Warn("request cancelled during completion", "elapsed", time.Since(start).String())
+		logger.Warn("client disconnected during completion", "elapsed", time.Since(start).String())
 		return
 	}
 	status, message, errType := classify(ctx, err)
@@ -265,4 +273,14 @@ func writeFailure(ctx context.Context, w http.ResponseWriter, s *stream, err err
 		return
 	}
 	WriteError(w, status, message)
+}
+
+// decodeRequest reads a JSON request body into v.
+func decodeRequest(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return false
+	}
+	return true
 }

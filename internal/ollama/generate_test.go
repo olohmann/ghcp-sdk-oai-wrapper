@@ -5,12 +5,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	wrapper "github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 )
 
 func TestGenerate_MethodNotAllowed(t *testing.T) {
-	h := Generate((*wrapper.Client)(nil), nil, HandlerOptions{})
+	h := Generate(nilClient, nil, HandlerOptions{})
 	req := httptest.NewRequest(http.MethodGet, "/api/generate", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -21,7 +19,7 @@ func TestGenerate_MethodNotAllowed(t *testing.T) {
 }
 
 func TestGenerate_MissingModel(t *testing.T) {
-	h := Generate((*wrapper.Client)(nil), nil, HandlerOptions{})
+	h := Generate(nilClient, nil, HandlerOptions{})
 	body := `{"prompt":"hello"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/generate", strings.NewReader(body))
 	rec := httptest.NewRecorder()
@@ -33,7 +31,7 @@ func TestGenerate_MissingModel(t *testing.T) {
 }
 
 func TestGenerate_MissingPrompt(t *testing.T) {
-	h := Generate((*wrapper.Client)(nil), nil, HandlerOptions{})
+	h := Generate(nilClient, nil, HandlerOptions{})
 	body := `{"model":"test"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/generate", strings.NewReader(body))
 	rec := httptest.NewRecorder()

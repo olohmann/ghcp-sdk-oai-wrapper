@@ -6,9 +6,14 @@
 
 On a Mac? Get the **[Copilot Model Bridge menu bar app](#-copilot-model-bridge-for-macos)**. 🍏
 
-A small, stateless Go server that turns the [GitHub Copilot SDK](https://github.com/github/copilot-sdk)
-into a drop-in `/v1/chat/completions` (or Ollama `/api/chat`) endpoint, with
-streaming, tool calling, vision, reasoning effort, and file attachments.
+A small, stateless Go server that turns GitHub Copilot's model API into a drop-in
+`/v1/chat/completions` (or Ollama `/api/chat`) endpoint, with streaming, tool calling,
+vision, reasoning effort, and file attachments.
+
+> **Branch `feature/direct-http`:** this version calls Copilot's model API over HTTP instead
+> of driving the [Copilot SDK](https://github.com/github/copilot-sdk) and CLI. It uses
+> Copilot service endpoints that are not a documented public API: they can change without
+> notice, and GitHub may treat unusual automated use as abuse. `main` keeps the SDK route.
 
 [![CI](https://github.com/olohmann/ghcp-sdk-oai-wrapper/actions/workflows/ci.yml/badge.svg)](https://github.com/olohmann/ghcp-sdk-oai-wrapper/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/olohmann/ghcp-sdk-oai-wrapper?sort=semver)](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/latest)
@@ -37,7 +42,7 @@ OpenAI SDK · Raycast · LangChain · Open WebUI · curl          Ollama clients
           /v1/chat/completions  ◄──── --mode openai | ollama ────►  /api/chat
                  └──────────────────────────┬───────────────────────┘
                                             ▼
-                         Copilot SDK (JSON-RPC) → Copilot CLI → GitHub Copilot
+        Copilot API (HTTPS): /chat/completions · /responses · /v1/messages
 ```
 
 ## ✨ Features
@@ -47,14 +52,14 @@ OpenAI SDK · Raycast · LangChain · Open WebUI · curl          Ollama clients
 | 🔌 **Two API surfaces** | OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) or Ollama-compatible (`/api/chat`, `/api/generate`, `/api/tags`, …), selected with `--mode`. |
 | ⚡ **Streaming** | SSE in OpenAI mode and NDJSON in Ollama mode, with explicit error events instead of silent hangs. |
 | 🛠️ **Tool calling** | Structured OpenAI `tool_calls`, executed by **your** client. Supports multi-round flows, parallel calls, and tools discovered mid-turn. |
-| 👁️ **Vision and files** | Inline `image_url` and `file` (PDF, text, …) content parts as base64 data URIs. |
-| 🧠 **Reasoning effort** | Per-request `reasoning_effort`, validated against each model's SDK-reported levels. |
-| 📇 **Rich model catalog** | `/v1/models` exposes `context_window`, `supports_vision`, and the reasoning capabilities reported by the SDK. |
-| 🔐 **Auth** | Optional bearer-token API auth, plus headless Copilot auth through `GITHUB_TOKEN`. |
+| 👁️ **Vision and files** | `image_url` parts and inline `file` parts (PDF and text) as base64 data URIs. |
+| 🧠 **Reasoning effort** | Per-request `reasoning_effort`, validated by Copilot against each model's levels. |
+| 📇 **Rich model catalog** | `/v1/models` exposes `context_window`, `supports_vision`, and the reasoning levels from Copilot's catalog. |
+| 🔐 **Auth** | Optional bearer-token API auth; Copilot auth through `GITHUB_TOKEN` or the GitHub CLI's login. |
 | 📈 **Observability** | Prometheus `/metrics`, structured JSON logs (`log/slog`), and `/healthz`. |
 | 🍏 **[Mac menu bar app](#-copilot-model-bridge-for-macos)** | **Copilot Model Bridge** runs everything locally with one click, and shows live request activity, quota and optional Raycast setup. |
 | 📦 **Hardened delivery** | Distroless multi-arch image, cosign signatures, SLSA provenance, SBOM, and a Helm chart. |
-| 🪶 **Lean** | Go stdlib plus the Copilot SDK only; no web frameworks. Every request uses a fresh, isolated Copilot session. |
+| 🪶 **Lean** | Go stdlib plus Prometheus; no web frameworks, no Copilot CLI. Requests are forwarded natively, with no added system prompt. |
 
 ## 🚀 Quick start
 
@@ -62,18 +67,20 @@ OpenAI SDK · Raycast · LangChain · Open WebUI · curl          Ollama clients
 
 ```bash
 docker run --rm -p 8080:8080 \
-  -e GITHUB_TOKEN=ghp_your_copilot_token \
+  -e GITHUB_TOKEN=gho_your_github_token \
   -e API_KEY=my-secret \
   ghcr.io/olohmann/ghcp-sdk-oai-wrapper:latest
 ```
 
-`GITHUB_TOKEN` must be a GitHub token with Copilot access, and the account needs an active
-**GitHub Copilot subscription**.
+The account needs an active **GitHub Copilot subscription**. `GITHUB_TOKEN` is sent to
+Copilot as-is, the way the Copilot CLI uses it: an OAuth token such as the one from
+`gh auth token` works; fine-grained personal access tokens need the **Copilot Requests**
+permission. Classic `ghp_` tokens are not accepted by Copilot.
 
 ### From source
 
-Requires **Go 1.26.11+** and **GitHub Copilot CLI 1.0.112**. The CLI must be authenticated
-and on your `PATH`, or you can set `COPILOT_CLI_PATH`.
+Requires **Go 1.26.11+**. Without `GITHUB_TOKEN`, the server uses the token of the
+[GitHub CLI](https://cli.github.com/) (`gh auth login` once; the server runs `gh auth token`).
 
 ```bash
 make build                      # → bin/ghcp-sdk-oai-wrapper
@@ -83,9 +90,6 @@ make install                    # → ~/.local/bin
 PORT=9090 API_KEY=my-secret LOG_LEVEL=debug ghcp-sdk-oai-wrapper
 ghcp-sdk-oai-wrapper --mode ollama --port 11434
 ```
-
-> The wrapper uses Copilot SDK **v1.0.34**. The Docker image bundles the matching CLI;
-> source and binary installs must provide the CLI themselves.
 
 ### Say hello
 
@@ -118,12 +122,9 @@ Use `GET /v1/models` to list the model IDs available to your Copilot account.
 | `MODE` | `--mode` | `openai` | API surface: `openai` or `ollama` |
 | `DEFAULT_MODEL` | `--default-model` | `claude-haiku-5.5` | Model used when a request omits `model` |
 | `API_KEY` | | *(empty)* | Bearer token required from clients; auth is disabled when empty |
-| `GITHUB_TOKEN` | | *(empty)* | GitHub token with Copilot access for headless authentication |
-| `COPILOT_CLI_PATH` | | *(auto)* | Path to the `copilot` CLI; defaults to `copilot` on `PATH` |
+| `GITHUB_TOKEN` | | *(empty)* | GitHub token for Copilot; when empty, `gh auth token` is used |
 | `LOG_LEVEL` | | `info` | `debug`, `info`, `warn`, or `error` |
-| `TOOL_SESSION_TTL` | | `10m` | How long a parked tool session waits for the client's tool results |
-| `TOOL_SESSION_MAX_PARKED` | | `256` | Maximum number of concurrently parked tool sessions; the oldest is evicted first |
-| `COMPLETION_TIMEOUT` | | `5m` | Total budget of one chat request, from session setup to the last byte (both modes) |
+| `COMPLETION_TIMEOUT` | | `5m` | Total budget of one chat request, to the last byte (both modes) |
 | `SSE_KEEPALIVE_INTERVAL` | | `15s` | Silence before an OpenAI stream gets a `: keepalive` comment; `0` disables |
 | `ADMIN_ADDR` | | *(disabled)* | Loopback `host:port` for the [admin API](docs/admin-api.md) (`127.0.0.1:0` picks a free port) |
 | `ADMIN_TOKEN` | | *(empty)* | Bearer token for the admin API; required together with `ADMIN_ADDR` |
@@ -175,29 +176,17 @@ Declare functions in the OpenAI `tools` field. When the model calls one, the wra
 structured `tool_calls` with `finish_reason: "tool_calls"`. Your client executes the tool and
 sends the result back as a `role: "tool"` message with the matching `tool_call_id`.
 
-- **Client-side execution.** Tools are declaration-only. They never run inside the wrapper.
-  Caller tools keep their names and take precedence over same-named Copilot built-ins such as
-  `bash` and `grep`. Copilot's own built-in and MCP tools stay disabled.
-- **Session parking.** Between rounds, the live Copilot session is parked in memory and keyed
-  by an opaque token embedded in each `tool_call_id`.
-- **Continuation.** A continuation request must end with the current round's tool results.
-  - Full chat history is fine: only the latest tool round selects the parked session.
-  - A new user message starts a fresh session.
-  - Tool declarations do not need to be repeated.
-- **Multi-round, parallel, and dynamic tools.**
-  - The model can call several tools at once or chain rounds.
-  - A continuation that includes `tools` replaces the session's tool set before results are
-    delivered. This supports clients that discover tools mid-turn.
-  - Omitted or `null` tools keep the current set; `[]` clears it.
-- **Failure behavior.**
-  - A failed tool update returns HTTP 500 before streaming starts, without resolving pending
-    calls.
-  - Expired sessions, restarts, or requests routed to another replica return **HTTP 409**
-    (`tool_session_expired`).
-  - Tools are never replayed automatically.
+- **Client-side execution.** Tools never run inside the wrapper; Copilot's own tools are not
+  involved.
+- **Stateless continuation.** Like the OpenAI API, every request carries the full
+  conversation: the assistant message with its `tool_calls`, followed by one `role: "tool"`
+  message per call, plus the `tools` declarations. Any replica can serve any round.
+- **Multi-round and parallel tools.** The model can call several tools at once or chain rounds.
+- **Failure behavior.** A tool result whose call is not in the request returns **HTTP 400**
+  ("send the full conversation history"). Tools are never replayed automatically.
 
-> Parked sessions live on the instance that issued the call. With multiple replicas, use
-> session affinity.
+> Earlier versions kept the Copilot session alive between rounds and accepted requests with
+> only the latest tool results. Clients that relied on that must now send the full history.
 
 </details>
 
@@ -216,11 +205,12 @@ format:
 ```
 
 - Use a model whose `/v1/models` entry has `supports_vision: true`.
-- `image_url` requires an `image/*` MIME type. Use `file` for PDFs and other documents.
-- Only `data:` URIs are supported. Remote `https://` URLs and OpenAI `file_id`
-  references are not.
-- MIME types pass through unchanged. Attachments are forwarded in memory; nothing is written
-  to disk.
+- `image_url` requires an `image/*` MIME type. Use `file` for PDFs and text files.
+- `file` parts take `file_data` as a `data:` URI; OpenAI `file_id` references are not supported.
+- Copilot's `/chat/completions` endpoint does not accept files, so requests with `file` parts
+  are sent to the model's Responses API (GPT models) or Messages API (Claude models). Text files
+  are inlined as text for Claude. Models with neither API (e.g. Gemini) reject `file` parts.
+- Attachments are forwarded in memory; nothing is written to disk.
 
 </details>
 
@@ -234,25 +224,24 @@ format:
 
 - Choose a level from the model's `supported_reasoning_efforts` in `/v1/models`. Levels
   such as `low`, `medium`, `high`, `xhigh`, and `max` are model-dependent.
-- Omit the field or set it to `null` to use the SDK default.
-- Unsupported values return **HTTP 400** before streaming starts.
-- During a tool round-trip, omit the field or repeat the original value. Changing it returns
-  HTTP 400 without consuming the parked session.
+- Omit the field or set it to `null` to use the model's default.
+- Unsupported values return **HTTP 400** from Copilot before streaming starts.
 
 </details>
 
 <details>
 <summary><b>📇 Model catalog</b></summary>
 
-`GET /v1/models` returns standard OpenAI model objects, extended with SDK-reported metadata:
+`GET /v1/models` lists the chat models of your Copilot account's model picker, as standard
+OpenAI model objects extended with metadata from Copilot's catalog:
 
 | Field | Meaning |
 |---|---|
-| `name` | Display name from the SDK, e.g. "Claude Sonnet 5.5"; omitted when not reported |
-| `context_window` | Total context limit in tokens; omitted when the SDK does not report one |
+| `name` | Display name, e.g. "Claude Sonnet 5.5"; omitted when not reported |
+| `context_window` | Total context limit in tokens; omitted when not reported |
 | `supports_vision` | Image input support; always present |
 | `supports_reasoning_effort` | Whether `reasoning_effort` is accepted |
-| `supported_reasoning_efforts` / `default_reasoning_effort` | Exact SDK levels and default; omitted when unknown |
+| `supported_reasoning_efforts` | Exact levels; omitted when unknown |
 
 Values are never inferred from model names or vendor defaults.
 
@@ -261,12 +250,11 @@ Values are never inferred from model names or vendor defaults.
 <details>
 <summary><b>🧯 Completion failures and timeouts</b></summary>
 
-- Each chat request has a total budget, five minutes by default (`COMPLETION_TIMEOUT`). It
-  covers session setup and tool-result RPCs, in both OpenAI and Ollama mode.
-- Copilot session errors are returned explicitly; they are never reported as empty
-  "successful" answers.
-- Non-streaming responses preserve upstream HTTP status, provider error type, and provider
-  error code when they are available. Otherwise the status is 500. A timeout returns **504**.
+- Each chat request has a total budget, five minutes by default (`COMPLETION_TIMEOUT`), in both
+  OpenAI and Ollama mode.
+- Copilot errors are returned explicitly; they are never reported as empty "successful" answers.
+- Errors before streaming starts keep Copilot's HTTP status, error type and code. Network
+  failures and truncated responses return **502**; a timeout returns **504**.
 - After SSE has started, failures are sent as an OpenAI `error` event followed by `[DONE]`,
   without a `finish_reason`.
 - In Ollama mode, failures before any output use the HTTP status; after streaming has started,
@@ -277,18 +265,22 @@ Values are never inferred from model names or vendor defaults.
 <details>
 <summary><b>🧮 Token usage</b></summary>
 
-Responses report the token usage Copilot reports for the request, summed over its model calls:
+Responses report the token usage Copilot reports for the request:
 
 - OpenAI: `usage` with `prompt_tokens`, `completion_tokens`, `total_tokens`,
   `prompt_tokens_details.cached_tokens` and `completion_tokens_details.reasoning_tokens`.
   Streams include it only when `stream_options.include_usage` is set.
 - Ollama: `prompt_eval_count` and `eval_count` on the final response.
 
-Counts include Copilot's own system prompt. Usage is omitted when Copilot reports none.
+Usage is omitted when Copilot reports none.
 
 </details>
 
 ## 🍏 Copilot Model Bridge for macOS
+
+> On branch `feature/direct-http`, the app is not yet adapted: its sign-in goes through the
+> bundled Copilot CLI, which this server no longer uses. The server needs `GITHUB_TOKEN` or a
+> `gh auth login`. Use the app with `main`.
 
 **Your Copilot models, one click away on your Mac.** Copilot Model Bridge runs the proxy from the menu bar. You don't need Docker or a token: it uses your own Copilot sign-in, serves `http://127.0.0.1:8080/v1`, and shows every request as it happens.
 
@@ -360,8 +352,8 @@ the catalog confirms them. Raycast watches the file and reloads it automatically
 built on **distroless** `gcr.io/distroless/cc-debian13`.
 
 - It contains no shell, package manager, Node.js, or npm.
-- It includes only the server and the Copilot CLI's standalone native binary.
-- It runs as uid/gid `1000` with `HOME=/home/copilot`.
+- It includes only the server binary, so set `GITHUB_TOKEN`.
+- It runs as uid/gid `1000`.
 - Its `HEALTHCHECK` uses `/server --healthcheck`.
 
 > Configure containers through environment variables (`PORT`, `MODE`, …), not CLI flags.
@@ -378,7 +370,7 @@ VERSION=1.2.3 make docker-build
 helm install copilot-proxy \
   oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper/charts/ghcp-sdk-oai-wrapper \
   --version 1.0.0 \
-  --set secrets.githubToken=ghp_... \
+  --set secrets.githubToken=gho_... \
   --set secrets.apiKey=my-secret
 ```
 
@@ -386,7 +378,7 @@ Use an externally managed secret with the keys `GITHUB_TOKEN` and, optionally, `
 
 ```bash
 kubectl create secret generic copilot-proxy-secret \
-  --from-literal=GITHUB_TOKEN=ghp_... --from-literal=API_KEY=my-secret
+  --from-literal=GITHUB_TOKEN=gho_... --from-literal=API_KEY=my-secret
 helm install copilot-proxy oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper/charts/ghcp-sdk-oai-wrapper \
   --version 1.0.0 --set secrets.existingSecret=copilot-proxy-secret
 ```
@@ -399,7 +391,7 @@ helm install copilot-proxy oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper/charts/gh
 | `config.port` / `config.logLevel` | `"8080"` / `"info"` | Listen port and log level |
 | `config.defaultModel` | `""` | Fallback model; empty uses `claude-haiku-5.5` |
 | `metrics.serviceMonitor.enabled` | `false` | Create a Prometheus Operator ServiceMonitor |
-| `autoscaling.enabled` | `false` | Enable the HorizontalPodAutoscaler; use session affinity for tools |
+| `autoscaling.enabled` | `false` | Enable the HorizontalPodAutoscaler |
 
 The chart is also available in the repository at `charts/ghcp-sdk-oai-wrapper/`.
 
@@ -428,15 +420,17 @@ restart. If the catalog cannot be loaded, a prefix rule is used instead (`gpt-`,
 
 ### How it works
 
-Every chat request creates a fresh Copilot session, sends the prompt, and returns or streams the
-response.
+The server keeps no conversation state. Each chat request is forwarded to Copilot's model API
+as one streaming HTTP request; buffered responses are assembled from the stream.
 
-- Finished sessions are torn down and deleted from the CLI session store in the background.
-- Only sessions awaiting tool results are kept alive between requests.
-- Sessions run in an empty temporary working directory.
-- Custom instructions, skills, git context, config discovery, and MCP servers are disabled.
-  This lets the model call start within tens of milliseconds.
-- At startup, the server warms the runtime with one throwaway session.
+- Requests go to `/chat/completions` unchanged apart from the resolved model, so Copilot
+  applies every option it supports and rejects the rest with its own error.
+- Models that only offer the Responses API (current GPT models) and requests with `file`
+  parts are translated to `/responses` or the Anthropic-style `/v1/messages`. Options with no
+  equivalent there, such as `presence_penalty`, return **HTTP 400** instead of being dropped.
+- Authentication mirrors the Copilot CLI: the GitHub token is the bearer, with the CLI's
+  integration ID; the account's API endpoint, login and quota come from GitHub at startup.
+- The model catalog is cached for ten minutes.
 
 ## 🔒 Supply-chain security
 
@@ -463,7 +457,7 @@ gh attestation verify oci://ghcr.io/olohmann/ghcp-sdk-oai-wrapper:1.0.0 --owner 
 ```bash
 make test        # unit tests (stdlib testing + httptest)
 make lint        # go vet
-make test-e2e    # live integration tests; requires an authenticated Copilot CLI
+make test-e2e    # live integration tests; requires GITHUB_TOKEN or `gh auth login`
 E2E_MODEL=<model-id> make test-e2e
 make mac-test    # GHCPCore Swift tests
 make mac-app     # build "macos/build/Copilot Model Bridge.app" (set DEVELOPER_ID to sign)
@@ -473,8 +467,8 @@ make help        # all targets
 ```text
 cmd/server/              Entrypoint, flags, health-check subcommand
 internal/config/         Environment and flag configuration
-internal/copilot/        Copilot SDK client, session lifecycle and tool RPCs
-internal/handler/        OpenAI handlers: chat, tools and parking, models, health
+internal/copilot/        Copilot HTTP client: auth, catalog, chat/Responses/Messages routing
+internal/handler/        OpenAI handlers: chat, models, health
 internal/oai/            OpenAI types and SSE writer
 internal/ollama/         Self-contained Ollama API: types, NDJSON, handlers
 internal/middleware/     Bearer-token auth

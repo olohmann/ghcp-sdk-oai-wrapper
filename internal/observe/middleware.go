@@ -3,8 +3,6 @@ package observe
 import (
 	"encoding/json"
 	"net/http"
-
-	copilot "github.com/github/copilot-sdk/go"
 )
 
 const errorSniffLimit = 4 << 10
@@ -104,54 +102,4 @@ func parseError(body []byte) (errType, message string) {
 		return "error", msg
 	}
 	return "", ""
-}
-
-// WatchSession subscribes t to a Copilot session's events for first-token
-// timing, tool-call names, usage and errors. It records metadata only and
-// returns the unsubscribe function. It is a no-op for a nil tracker.
-func WatchSession(t *Tracker, session *copilot.Session) func() {
-	if t == nil || session == nil {
-		return func() {}
-	}
-	return session.On(func(event copilot.SessionEvent) {
-		switch d := event.Data.(type) {
-		case *copilot.AssistantMessageDeltaData:
-			if d.DeltaContent != "" {
-				t.FirstToken()
-			}
-		case *copilot.ExternalToolRequestedData:
-			t.ToolCall(d.ToolName)
-		case *copilot.AssistantUsageData:
-			t.AddUsage(usageFrom(d))
-		case *copilot.SessionErrorData:
-			if event.AgentID != nil && *event.AgentID != "" {
-				return
-			}
-			typ := d.ErrorType
-			if d.ErrorCode != nil && *d.ErrorCode != "" {
-				typ = *d.ErrorCode
-			}
-			t.Error(typ, d.Message)
-		}
-	})
-}
-
-func usageFrom(d *copilot.AssistantUsageData) Usage {
-	v := func(p *int64) int64 {
-		if p == nil {
-			return 0
-		}
-		return *p
-	}
-	u := Usage{
-		InputTokens:      v(d.InputTokens),
-		OutputTokens:     v(d.OutputTokens),
-		CacheReadTokens:  v(d.CacheReadTokens),
-		CacheWriteTokens: v(d.CacheWriteTokens),
-		ReasoningTokens:  v(d.ReasoningTokens),
-	}
-	if d.Cost != nil {
-		u.Cost = *d.Cost
-	}
-	return u
 }

@@ -25,7 +25,7 @@ func testServer(t *testing.T) (*httptest.Server, *observe.Recorder) {
 		Version: "1.2.3", Mode: "openai", ListenAddr: "127.0.0.1:8080",
 		StartedAt: time.Now().Add(-time.Minute), Recorder: rec,
 		Health: func(_ context.Context, refresh bool) copilot.Health {
-			return copilot.Health{Authenticated: true, Login: "octocat", CLIVersion: map[bool]string{true: "refreshed", false: "cached"}[refresh]}
+			return copilot.Health{Authenticated: true, Login: "octocat", Host: map[bool]string{true: "refreshed", false: "cached"}[refresh]}
 		},
 		ParkedSessions: func() int { return 2 },
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -92,11 +92,11 @@ func TestStatusAndRefresh(t *testing.T) {
 	srv, _ := testServer(t)
 	var s Status
 	_ = json.NewDecoder(do(t, srv, http.MethodGet, "/admin/v1/status", testToken).Body).Decode(&s)
-	if s.Version != "1.2.3" || s.ParkedSessions != 2 || s.Health.Login != "octocat" || s.Health.CLIVersion != "cached" || s.UptimeSeconds < 59 || s.PID == 0 {
+	if s.Version != "1.2.3" || s.ParkedSessions != 2 || s.Health.Login != "octocat" || s.Health.Host != "cached" || s.UptimeSeconds < 59 || s.PID == 0 {
 		t.Fatalf("status = %+v", s)
 	}
 	_ = json.NewDecoder(do(t, srv, http.MethodPost, "/admin/v1/health/refresh", testToken).Body).Decode(&s)
-	if s.Health.CLIVersion != "refreshed" {
+	if s.Health.Host != "refreshed" {
 		t.Fatalf("refresh did not force a health refresh: %+v", s.Health)
 	}
 	if resp := do(t, srv, http.MethodPost, "/admin/v1/status", testToken); resp.StatusCode != http.StatusMethodNotAllowed {

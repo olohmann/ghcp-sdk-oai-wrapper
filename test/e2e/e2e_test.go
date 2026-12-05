@@ -39,7 +39,7 @@ import (
 var (
 	serverURL string
 	apiKey    = "test-e2e-key"
-	testModel = "auto"
+	testModel = config.DefaultModel
 )
 
 // serverProcess holds the running server for the test suite.

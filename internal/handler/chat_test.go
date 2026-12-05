@@ -1,356 +1,168 @@
 package handler
 
 import (
-	"encoding/base64"
+	"bytes"
+	"encoding/json"
+	"io"
 	"log/slog"
-	"os"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
-
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot/copilottest"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/oai"
 )
 
-// silentLogger keeps tests quiet by routing slog output to /dev/null at error level.
-func silentLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+func silentLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+func serve(t *testing.T, srv *copilottest.Server, opts Options, payload string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(payload)))
+	ChatCompletions(srv.Client(t), silentLogger(), opts).ServeHTTP(rec, req)
+	return rec
 }
 
-func TestParseDataURI(t *testing.T) {
-	pngData := []byte{0x89, 0x50, 0x4E, 0x47}
-	b64 := base64.StdEncoding.EncodeToString(pngData)
-	uri := "data:image/png;base64," + b64
-
-	mime, data, err := parseDataURI(uri)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+// sseData returns the data payloads of an SSE body.
+func sseData(body string) []string {
+	var out []string
+	for _, line := range strings.Split(body, "\n") {
+		if data, ok := strings.CutPrefix(line, "data: "); ok {
+			out = append(out, data)
+		}
 	}
-	if mime != "image/png" {
-		t.Errorf("expected image/png, got %q", mime)
-	}
-	if len(data) != len(pngData) {
-		t.Errorf("expected %d bytes, got %d", len(pngData), len(data))
-	}
+	return out
 }
 
-func TestParseDataURI_NotDataURI(t *testing.T) {
-	if _, _, err := parseDataURI("https://example.com/image.png"); err == nil {
-		t.Error("expected error for non-data URI")
-	}
+var toolAnswer = []string{
+	`{"choices":[{"index":0,"delta":{"content":"Let me check."}}]}`,
+	`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{\"q\""}}]}}]}`,
+	`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":":1}"}},{"index":1,"id":"call_b","type":"function","function":{"name":"other","arguments":"{}"}}]}}]}`,
+	`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":5}}`,
+	"[DONE]",
 }
 
-func TestParseDataURI_InvalidBase64(t *testing.T) {
-	if _, _, err := parseDataURI("data:image/png;base64,!!!invalid!!!"); err == nil {
-		t.Error("expected error for invalid base64")
+func TestChatCompletions_BufferedAssemblesStream(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("m")}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.SSE(w, toolAnswer...)
+	})
+	rec := serve(t, srv, Options{}, `{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	var resp oai.ChatCompletionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
-}
-
-func TestParseDataURI_NoBase64Encoding(t *testing.T) {
-	if _, _, err := parseDataURI("data:text/plain,Hello"); err == nil {
-		t.Error("expected error for non-base64 encoding")
-	}
-}
-
-func TestExtractAttachments_NoAttachments(t *testing.T) {
-	messages := []oai.Message{
-		{Role: "user", Content: oai.NewTextContent("Hello")},
-	}
-	attachments, err := extractAttachments(messages, silentLogger())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(attachments) != 0 {
-		t.Errorf("expected 0 attachments, got %d", len(attachments))
+	msg := resp.Choices[0].Message
+	if msg.Content.Text != "Let me check." || *resp.Choices[0].FinishReason != "tool_calls" || len(msg.ToolCalls) != 2 ||
+		msg.ToolCalls[0] != (oai.ToolCall{ID: "call_a", Type: "function", Function: oai.FunctionCall{Name: "lookup", Arguments: `{"q":1}`}}) ||
+		msg.ToolCalls[1].ID != "call_b" || resp.Usage == nil || resp.Usage.TotalTokens != 17 {
+		t.Fatalf("response = %s", rec.Body.String())
 	}
 }
 
-func TestExtractAttachments_ImageURL_DataURI(t *testing.T) {
-	pngData := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A}
-	pngB64 := base64.StdEncoding.EncodeToString(pngData)
-	dataURI := "data:image/png;base64," + pngB64
+func TestChatCompletions_StreamingUsageChunk(t *testing.T) {
+	for _, include := range []bool{false, true} {
+		srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("m")}, func(w http.ResponseWriter, r *http.Request) {
+			copilottest.SSE(w, copilottest.ChatText("Hi", 9, 2)...)
+		})
+		payload := `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+		if include {
+			payload = `{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`
+		}
+		events := sseData(serve(t, srv, Options{}, payload).Body.String())
+		finish := len(events) - 2 // the usage chunk, when requested, follows the finish chunk
+		if include {
+			finish--
+		}
+		if events[len(events)-1] != "[DONE]" || !strings.Contains(events[finish], `"finish_reason":"stop"`) {
+			t.Fatalf("include=%t events: %v", include, events)
+		}
+		hasUsage := strings.Contains(strings.Join(events, ""), `"usage"`)
+		if hasUsage != include || include && !strings.Contains(events[len(events)-2], `"choices":[],"usage":{"prompt_tokens":9`) {
+			t.Fatalf("include=%t events: %v", include, events)
+		}
+	}
+}
 
-	messages := []oai.Message{
+func TestChatCompletions_Failures(t *testing.T) {
+	tests := []struct {
+		name       string
+		stream     bool
+		respond    http.HandlerFunc
+		status     int
+		wantInBody string
+	}{
 		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "text", Text: "What is this?"},
-					{Type: "image_url", ImageURL: &oai.ImageURL{URL: dataURI}},
-				},
+			name: "rejection before streaming keeps status", stream: true,
+			respond: func(w http.ResponseWriter, r *http.Request) {
+				copilottest.Error(w, http.StatusBadRequest, "invalid_reasoning_effort", "bad effort")
 			},
+			status: http.StatusBadRequest, wantInBody: `"code":"invalid_reasoning_effort"`,
+		},
+		{
+			name: "failure after streaming started", stream: true,
+			respond: func(w http.ResponseWriter, r *http.Request) {
+				copilottest.SSE(w, `{"choices":[{"index":0,"delta":{"content":"par"}}]}`, `{"error":{"message":"upstream broke"}}`)
+			},
+			status: http.StatusOK, wantInBody: `"message":"upstream broke"`,
+		},
+		{
+			name: "truncated buffered response",
+			respond: func(w http.ResponseWriter, r *http.Request) {
+				copilottest.SSE(w, `{"choices":[{"index":0,"delta":{"content":"par"}}]}`)
+			},
+			status: http.StatusBadGateway, wantInBody: "ended before",
+		},
+		{
+			name: "timeout", stream: true,
+			respond: func(w http.ResponseWriter, r *http.Request) {
+				copilottest.SSE(w, `{"choices":[{"index":0,"delta":{"content":"slow"}}]}`)
+				<-r.Context().Done()
+			},
+			status: http.StatusOK, wantInBody: `"code":"completion_timeout"`,
 		},
 	}
-
-	attachments, err := extractAttachments(messages, silentLogger())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(attachments) != 1 {
-		t.Fatalf("expected 1 attachment, got %d", len(attachments))
-	}
-	blob, ok := attachments[0].(*copilot.AttachmentBlob)
-	if !ok {
-		t.Fatalf("expected *AttachmentBlob, got %T", attachments[0])
-	}
-	if blob.MIMEType != "image/png" {
-		t.Errorf("expected MIMEType=image/png, got %q", blob.MIMEType)
-	}
-	if blob.Data == nil || *blob.Data != pngB64 {
-		t.Errorf("expected Data to round-trip to original base64; want len=%d", len(pngB64))
-	}
-	if blob.DisplayName != nil {
-		t.Errorf("expected DisplayName=nil for unnamed image_url, got %q", *blob.DisplayName)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("m")}, tt.respond)
+			payload := `{"model":"m","stream":` + map[bool]string{true: "true", false: "false"}[tt.stream] + `,"messages":[{"role":"user","content":"hi"}]}`
+			rec := serve(t, srv, Options{CompletionTimeout: 200 * time.Millisecond}, payload)
+			body := rec.Body.String()
+			if rec.Code != tt.status || !strings.Contains(body, tt.wantInBody) || strings.Contains(body, `"finish_reason":"stop"`) {
+				t.Fatalf("status %d body %s", rec.Code, body)
+			}
+			if tt.status == http.StatusOK && !strings.HasSuffix(body, "data: [DONE]\n\n") {
+				t.Fatalf("stream not terminated: %s", body)
+			}
+		})
 	}
 }
 
-func TestExtractAttachments_ImageURL_Multiple(t *testing.T) {
-	imgB64 := base64.StdEncoding.EncodeToString([]byte{0xFF, 0xD8, 0xFF})
-	messages := []oai.Message{
-		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "text", Text: "Compare"},
-					{Type: "image_url", ImageURL: &oai.ImageURL{URL: "data:image/jpeg;base64," + imgB64}},
-					{Type: "image_url", ImageURL: &oai.ImageURL{URL: "data:image/png;base64," + imgB64}},
-				},
-			},
-		},
-	}
-	attachments, err := extractAttachments(messages, silentLogger())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(attachments) != 2 {
-		t.Errorf("expected 2 attachments, got %d", len(attachments))
+func TestChatCompletions_RejectsBareToolResults(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("m")}, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("request reached Copilot")
+	})
+	rec := serve(t, srv, Options{}, `{"model":"m","messages":[{"role":"tool","tool_call_id":"call_x","content":"42"}]}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "full conversation history") {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
 }
 
-func TestExtractAttachments_ImageURL_SkipsHTTPURLs(t *testing.T) {
-	messages := []oai.Message{
-		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "image_url", ImageURL: &oai.ImageURL{URL: "https://example.com/image.png"}},
-				},
-			},
-		},
+func TestModels_MapsCatalog(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{
+		{ID: "vision-reasoner", Endpoints: []string{"/chat/completions"}, Efforts: []string{"low", "high"}, Vision: true},
+		copilottest.ChatModel("plain"),
+	}, nil)
+	rec := httptest.NewRecorder()
+	Models(srv.Client(t), silentLogger()).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	var resp oai.ModelListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || len(resp.Data) != 2 {
+		t.Fatalf("%d: %s", rec.Code, rec.Body.String())
 	}
-	attachments, err := extractAttachments(messages, silentLogger())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(attachments) != 0 {
-		t.Errorf("expected 0 attachments (HTTP URLs skipped), got %d", len(attachments))
-	}
-}
-
-func TestExtractAttachments_ImageURL_RejectsPDF(t *testing.T) {
-	b64 := base64.StdEncoding.EncodeToString([]byte("%PDF-1.4"))
-	messages := []oai.Message{
-		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "image_url", ImageURL: &oai.ImageURL{URL: "data:application/pdf;base64," + b64}},
-				},
-			},
-		},
-	}
-	_, err := extractAttachments(messages, silentLogger())
-	if err == nil {
-		t.Fatal("expected error rejecting PDF on image_url, got nil")
-	}
-	if !strings.Contains(err.Error(), "image/*") || !strings.Contains(err.Error(), "file") {
-		t.Errorf("expected error to mention image/* and file part, got: %v", err)
-	}
-}
-
-func TestExtractAttachments_FilePart_PDF(t *testing.T) {
-	pdfData := []byte("%PDF-1.4 fake content for test")
-	pdfB64 := base64.StdEncoding.EncodeToString(pdfData)
-	dataURI := "data:application/pdf;base64," + pdfB64
-
-	messages := []oai.Message{
-		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "text", Text: "Summarize this PDF"},
-					{Type: "file", File: &oai.FilePart{FileData: dataURI, Filename: "report.pdf"}},
-				},
-			},
-		},
-	}
-
-	attachments, err := extractAttachments(messages, silentLogger())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(attachments) != 1 {
-		t.Fatalf("expected 1 attachment, got %d", len(attachments))
-	}
-	blob, ok := attachments[0].(*copilot.AttachmentBlob)
-	if !ok {
-		t.Fatalf("expected *AttachmentBlob, got %T", attachments[0])
-	}
-	if blob.MIMEType != "application/pdf" {
-		t.Errorf("expected MIMEType=application/pdf, got %q", blob.MIMEType)
-	}
-	if blob.Data == nil || *blob.Data != pdfB64 {
-		t.Errorf("expected Data to round-trip to original base64")
-	}
-	if blob.DisplayName == nil || *blob.DisplayName != "report.pdf" {
-		t.Errorf("expected DisplayName=report.pdf, got %v", blob.DisplayName)
-	}
-}
-
-func TestExtractAttachments_FilePart_FilenameSanitized(t *testing.T) {
-	b64 := base64.StdEncoding.EncodeToString([]byte("x"))
-	messages := []oai.Message{
-		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "file", File: &oai.FilePart{
-						FileData: "data:application/pdf;base64," + b64,
-						Filename: "/etc/passwd",
-					}},
-				},
-			},
-		},
-	}
-	attachments, err := extractAttachments(messages, silentLogger())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	blob := attachments[0].(*copilot.AttachmentBlob)
-	if blob.DisplayName == nil || *blob.DisplayName != "passwd" {
-		t.Errorf("expected sanitized DisplayName=passwd, got %v", blob.DisplayName)
-	}
-}
-
-func TestExtractAttachments_FilePart_FileIDRejected(t *testing.T) {
-	messages := []oai.Message{
-		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "file", File: &oai.FilePart{FileID: "file-abc123"}},
-				},
-			},
-		},
-	}
-	_, err := extractAttachments(messages, silentLogger())
-	if err == nil {
-		t.Fatal("expected error for file_id, got nil")
-	}
-	if !strings.Contains(err.Error(), "file_id is not supported") {
-		t.Errorf("unexpected error message: %v", err)
-	}
-}
-
-func TestExtractAttachments_FilePart_MissingFileData(t *testing.T) {
-	messages := []oai.Message{
-		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "file", File: &oai.FilePart{Filename: "empty.pdf"}},
-				},
-			},
-		},
-	}
-	_, err := extractAttachments(messages, silentLogger())
-	if err == nil {
-		t.Fatal("expected error for missing file_data, got nil")
-	}
-	if !strings.Contains(err.Error(), "file_data") {
-		t.Errorf("unexpected error message: %v", err)
-	}
-}
-
-func TestExtractAttachments_FilePart_NonDataURI(t *testing.T) {
-	messages := []oai.Message{
-		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "file", File: &oai.FilePart{FileData: "https://example.com/doc.pdf"}},
-				},
-			},
-		},
-	}
-	_, err := extractAttachments(messages, silentLogger())
-	if err == nil {
-		t.Fatal("expected error for non-data URI, got nil")
-	}
-}
-
-func TestExtractAttachments_FilePart_NoFilenamePassThrough(t *testing.T) {
-	// An unnamed file part should still produce a Blob with the MIME type
-	// preserved; DisplayName stays nil.
-	b64 := base64.StdEncoding.EncodeToString([]byte("hello"))
-	messages := []oai.Message{
-		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "file", File: &oai.FilePart{
-						FileData: "data:application/octet-stream;base64," + b64,
-					}},
-				},
-			},
-		},
-	}
-	attachments, err := extractAttachments(messages, silentLogger())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	blob := attachments[0].(*copilot.AttachmentBlob)
-	if blob.MIMEType != "application/octet-stream" {
-		t.Errorf("expected MIME passed through, got %q", blob.MIMEType)
-	}
-	if blob.DisplayName != nil {
-		t.Errorf("expected DisplayName=nil for unnamed file part, got %q", *blob.DisplayName)
-	}
-}
-
-func TestBuildPrompt_MultimodalContent(t *testing.T) {
-	messages := []oai.Message{
-		{Role: "system", Content: oai.NewTextContent("You are helpful.")},
-		{
-			Role: "user",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "text", Text: "Describe this image"},
-					{Type: "image_url", ImageURL: &oai.ImageURL{URL: "data:image/png;base64,abc"}},
-				},
-			},
-		},
-	}
-	prompt := buildPrompt(messages)
-	if prompt != "Describe this image" {
-		t.Errorf("expected 'Describe this image', got %q", prompt)
-	}
-}
-
-func TestExtractSystemMessage_MultimodalContent(t *testing.T) {
-	messages := []oai.Message{
-		{
-			Role: "system",
-			Content: oai.MessageContent{
-				Parts: []oai.ContentPart{
-					{Type: "text", Text: "System instruction"},
-				},
-			},
-		},
-		{Role: "user", Content: oai.NewTextContent("Hello")},
-	}
-	sysMsg := extractSystemMessage(messages)
-	if sysMsg != "System instruction" {
-		t.Errorf("expected 'System instruction', got %q", sysMsg)
+	m := resp.Data[0]
+	if m.ID != "vision-reasoner" || !m.SupportsVision || !m.SupportsReasoningEffort || len(m.SupportedReasoningEfforts) != 2 ||
+		*m.ContextWindow != 1000 || resp.Data[1].SupportsReasoningEffort {
+		t.Fatalf("models = %+v", resp.Data)
 	}
 }

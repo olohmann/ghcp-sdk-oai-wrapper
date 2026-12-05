@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -185,8 +186,8 @@ func TestChatCompletions_ToolRoundTrip_NonStreaming(t *testing.T) {
 		t.Fatal("turn 2: expected a choice")
 	}
 	choice := second.Choices[0]
-	// The parked session resolved the original pending call, so the model
-	// continues to a final answer instead of re-invoking the tool.
+	// The tool result is in the history, so the model continues to a final
+	// answer instead of re-invoking the tool.
 	if choice.FinishReason != "stop" {
 		t.Errorf("expected finish_reason=stop on resume, got %q", choice.FinishReason)
 	}
@@ -200,52 +201,34 @@ func TestChatCompletions_ToolRoundTrip_NonStreaming(t *testing.T) {
 	}
 }
 
-// TestChatCompletions_ToolSessionExpired_409 verifies that a turn-2 request whose
-// tool_call_id does not map to a live parked session returns HTTP 409 with the
-// tool_session_expired error type (there is no replay fallback).
-func TestChatCompletions_ToolSessionExpired_409(t *testing.T) {
-	// A well-formed but never-parked token: call_<token>_<index>. The token is
-	// underscore-free hex so it decodes cleanly, but no session exists for it.
-	fakeID := "call_deadbeefdeadbeefdeadbeefdeadbeef_0"
+// TestChatCompletions_BareToolResultRejected verifies that tool results
+// without the assistant message that requested them are rejected: the server
+// keeps no state between requests, so clients send the full conversation.
+func TestChatCompletions_BareToolResultRejected(t *testing.T) {
 	turn2 := map[string]any{
 		"model": testModel,
 		"messages": []map[string]any{
-			{"role": "system", "content": "You must use the get_weather tool."},
-			{"role": "user", "content": "What's the weather in Paris? Use the get_weather tool."},
-			{"role": "assistant", "content": nil, "tool_calls": []map[string]any{{
-				"id":       fakeID,
-				"type":     "function",
-				"function": map[string]any{"name": "get_weather", "arguments": `{"city":"Paris"}`},
-			}}},
-			{"role": "tool", "tool_call_id": fakeID, "content": "In Paris it is 18C."},
+			{"role": "tool", "tool_call_id": "call_unknown", "content": "In Paris it is 18C."},
 		},
-		"tools":       []any{weatherTool},
-		"tool_choice": "auto",
+		"tools": []any{weatherTool},
 	}
 
 	resp := postJSON(t, "/v1/chat/completions", turn2)
 	defer resp.Body.Close()
-	assertStatus(t, resp, http.StatusConflict)
-
-	var errBody struct {
-		Error struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"error"`
-	}
-	decodeJSON(t, resp.Body, &errBody)
-	if errBody.Error.Type != "tool_session_expired" {
-		t.Errorf("expected error.type=tool_session_expired, got %q (message=%q)", errBody.Error.Type, errBody.Error.Message)
+	assertStatus(t, resp, http.StatusBadRequest)
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "full conversation history") {
+		t.Errorf("expected a full-history error, got %s", body)
 	}
 }
 
 // TestChatCompletions_ToolRoundTrip_Streaming verifies the two-turn loop over the
-// streaming path: turn-1 streams tool_calls deltas, turn-2 resolves the parked
-// session and streams the final answer terminated by finish_reason:"stop".
+// streaming path: turn-2 sends the full history and streams the final answer
+// terminated by finish_reason:"stop".
 func TestChatCompletions_ToolRoundTrip_Streaming(t *testing.T) {
 	tools := []any{weatherTool}
 
-	// Turn 1 (non-streaming) to obtain the minted tool_call id cleanly.
+	// Turn 1 (non-streaming) to obtain the tool_call id cleanly.
 	turn1 := map[string]any{
 		"model": testModel,
 		"messages": []map[string]any{
@@ -267,7 +250,7 @@ func TestChatCompletions_ToolRoundTrip_Streaming(t *testing.T) {
 	}
 	tc := first.Choices[0].Message.ToolCalls[0]
 
-	// Turn 2 (streaming): resolve the parked call with a distinctive result.
+	// Turn 2 (streaming): answer the call with a distinctive result.
 	const distinctive = "the weather is 42 degrees Celsius and raining frogs"
 	turn2 := map[string]any{
 		"model": testModel,
@@ -344,14 +327,13 @@ func TestChatCompletions_ToolRoundTrip_Streaming(t *testing.T) {
 	}
 }
 
-// TestChatCompletions_ToolMultiStep_Parked exercises multi-step agentic tool use
+// TestChatCompletions_ToolMultiStep exercises multi-step agentic tool use
 // across HTTP round-trips: after the first tool result is delivered, the model
-// may request a second tool call on the same parked session. The test asserts
-// the mechanism is sound — the round-trip always completes with HTTP 200 and,
-// if a second tool is requested, its call is well-formed and embeds a parking
-// token so a further turn could resolve it. Whether the model chains a second
-// call is model-dependent, so a direct final answer is also accepted.
-func TestChatCompletions_ToolMultiStep_Parked(t *testing.T) {
+// may request a second tool call. The round-trip always completes with HTTP 200
+// and, if a second tool is requested, its call is well-formed. Whether the
+// model chains a second call is model-dependent, so a direct final answer is
+// also accepted.
+func TestChatCompletions_ToolMultiStep(t *testing.T) {
 	tools := []any{weatherTool}
 
 	turn1 := map[string]any{
@@ -423,8 +405,8 @@ func TestChatCompletions_ToolMultiStep_Parked(t *testing.T) {
 		if next.Function.Name != "get_weather" {
 			t.Errorf("expected a second get_weather call, got %q", next.Function.Name)
 		}
-		if !strings.HasPrefix(next.ID, "call_") {
-			t.Errorf("multi-step tool_call id should embed a fresh parking token, got %q", next.ID)
+		if next.ID == "" {
+			t.Error("multi-step tool_call has no id")
 		}
 		t.Logf("multi-step: model chained a second tool call %s(%s)", next.Function.Name, next.Function.Arguments)
 	case "stop":

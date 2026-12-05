@@ -5,13 +5,12 @@ import (
 	"log/slog"
 	"net/http"
 
-	copilot "github.com/github/copilot-sdk/go"
-
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/oai"
 )
 
 type modelLister interface {
-	ListModels(context.Context) ([]copilot.ModelInfo, error)
+	ListModels(context.Context) ([]copilot.Model, error)
 }
 
 // Models returns the handler for GET /v1/models.
@@ -25,7 +24,7 @@ func Models(client modelLister, logger *slog.Logger) http.HandlerFunc {
 		models, err := client.ListModels(r.Context())
 		if err != nil {
 			logger.Error("failed to list models", "error", err)
-			oai.WriteError(w, http.StatusInternalServerError, "failed to list models", "server_error")
+			oai.WriteError(w, http.StatusBadGateway, "failed to list models", "server_error")
 			return
 		}
 
@@ -37,11 +36,10 @@ func Models(client modelLister, logger *slog.Logger) http.HandlerFunc {
 				Created:                   oai.NowUnix(),
 				OwnedBy:                   "github-copilot",
 				Name:                      m.Name,
-				ContextWindow:             m.Capabilities.Limits.MaxContextWindowTokens,
-				SupportsVision:            m.Capabilities.Supports.Vision,
-				SupportsReasoningEffort:   m.Capabilities.Supports.ReasoningEffort,
-				SupportedReasoningEfforts: m.SupportedReasoningEfforts,
-				DefaultReasoningEffort:    m.DefaultReasoningEffort,
+				ContextWindow:             m.ContextWindow,
+				SupportsVision:            m.Vision,
+				SupportsReasoningEffort:   len(m.ReasoningEfforts) > 0,
+				SupportedReasoningEfforts: m.ReasoningEfforts,
 			})
 		}
 

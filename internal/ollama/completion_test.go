@@ -1,7 +1,6 @@
 package ollama
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -11,32 +10,10 @@ import (
 	"testing"
 	"time"
 
-	copilot "github.com/github/copilot-sdk/go"
-
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot/copilottest"
 )
 
 func silentLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
-
-type fakeClient struct {
-	session   *copilot.Session
-	streaming bool
-}
-
-func (f *fakeClient) ResolveModel(model string) string { return model }
-func (f *fakeClient) NewChatSession(_ context.Context, _, _ string, streaming bool) (*copilot.Session, error) {
-	f.streaming = streaming
-	return f.session, nil
-}
-func (f *fakeClient) ReleaseSession(*copilot.Session) {}
-
-func usage(in, out int64) *copilot.AssistantUsageData {
-	return &copilot.AssistantUsageData{Model: "m", InputTokens: copilottest.Int64(in), OutputTokens: copilottest.Int64(out)}
-}
-
-func sessionFailure(status int32) *copilot.SessionErrorData {
-	return &copilot.SessionErrorData{ErrorType: "query", Message: "synthetic failure", StatusCode: &status}
-}
 
 func ndjsonLines(t *testing.T, body string) []map[string]any {
 	t.Helper()
@@ -51,94 +28,113 @@ func ndjsonLines(t *testing.T, body string) []map[string]any {
 	return lines
 }
 
-func serveChat(t *testing.T, client *fakeClient, body string, opts HandlerOptions) *httptest.ResponseRecorder {
+func serveOllama(t *testing.T, srv *copilottest.Server, path, body string, opts HandlerOptions) *httptest.ResponseRecorder {
 	t.Helper()
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body))
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		Chat(client, silentLogger(), opts).ServeHTTP(rec, req)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("handler did not return")
+	h := Chat(srv.Client(t), silentLogger(), opts)
+	if path == "/api/generate" {
+		h = Generate(srv.Client(t), silentLogger(), opts)
 	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
 	return rec
 }
 
-const chatBody = `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+func textServer(t *testing.T) *copilottest.Server {
+	return copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("m")}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.SSE(w, copilottest.ChatText("Hello", 12, 3)...)
+	})
+}
 
 func TestChat_StreamingReportsUsage(t *testing.T) {
-	client := &fakeClient{session: copilottest.Session(t,
-		&copilot.AssistantMessageDeltaData{MessageID: "x", DeltaContent: "Hel"},
-		&copilot.AssistantMessageDeltaData{MessageID: "x", DeltaContent: "lo"},
-		&copilot.AssistantMessageData{MessageID: "x", Content: "Hello"},
-		usage(12, 3),
-		&copilot.SessionIdleData{},
-	)}
-	rec := serveChat(t, client, chatBody, HandlerOptions{})
-	lines := ndjsonLines(t, rec.Body.String())
-	if rec.Code != http.StatusOK || len(lines) != 3 || !client.streaming {
-		t.Fatalf("status=%d streaming=%t body=%s", rec.Code, client.streaming, rec.Body.String())
-	}
-	last := lines[2]
-	if last["done"] != true || last["prompt_eval_count"] != float64(12) || last["eval_count"] != float64(3) {
-		t.Fatalf("final line = %v", last)
-	}
-}
-
-func TestChat_NonStreamingReportsUsage(t *testing.T) {
-	client := &fakeClient{session: copilottest.Session(t,
-		&copilot.AssistantMessageData{MessageID: "x", Content: "Hello"},
-		usage(7, 2),
-		&copilot.SessionIdleData{},
-	)}
-	rec := serveChat(t, client, `{"model":"m","stream":false,"messages":[{"role":"user","content":"hi"}]}`, HandlerOptions{})
-	var resp ChatResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
-	}
-	if rec.Code != http.StatusOK || resp.Message.Content != "Hello" || resp.PromptEvalCount != 7 || resp.EvalCount != 2 {
-		t.Fatalf("status=%d resp=%+v", rec.Code, resp)
-	}
-}
-
-func TestChat_SessionErrorBeforeOutputUsesHTTPStatus(t *testing.T) {
-	client := &fakeClient{session: copilottest.Session(t, sessionFailure(http.StatusTooManyRequests))}
-	rec := serveChat(t, client, chatBody, HandlerOptions{})
-	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "synthetic failure") {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-}
-
-func TestChat_SessionErrorAfterOutputEndsStream(t *testing.T) {
-	client := &fakeClient{session: copilottest.Session(t,
-		&copilot.AssistantMessageDeltaData{MessageID: "x", DeltaContent: "partial"},
-		sessionFailure(http.StatusInternalServerError),
-		&copilot.SessionIdleData{},
-	)}
-	rec := serveChat(t, client, chatBody, HandlerOptions{})
+	rec := serveOllama(t, textServer(t), "/api/chat", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, HandlerOptions{})
 	lines := ndjsonLines(t, rec.Body.String())
 	last := lines[len(lines)-1]
-	if rec.Code != http.StatusOK || !strings.Contains(last["error"].(string), "synthetic failure") {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	if strings.Contains(rec.Body.String(), `"done":true`) {
-		t.Fatalf("failed stream reported success: %s", rec.Body.String())
+	if rec.Code != http.StatusOK || lines[0]["message"].(map[string]any)["content"] != "Hello" ||
+		last["done"] != true || last["prompt_eval_count"] != float64(12) || last["eval_count"] != float64(3) {
+		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
 	}
 }
 
-func TestGenerate_TimeoutIsExplicit(t *testing.T) {
-	for _, stream := range []string{"true", "false"} {
-		t.Run("stream="+stream, func(t *testing.T) {
-			client := &fakeClient{session: copilottest.Session(t)} // never completes
-			rec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodPost, "/api/generate", strings.NewReader(`{"model":"m","prompt":"hi","stream":`+stream+`}`))
-			Generate(client, silentLogger(), HandlerOptions{CompletionTimeout: 100 * time.Millisecond}).ServeHTTP(rec, req)
-			if rec.Code != http.StatusGatewayTimeout || !strings.Contains(rec.Body.String(), "timed out") {
-				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+func TestChat_ForwardsHistoryOptionsAndImages(t *testing.T) {
+	srv := textServer(t)
+	rec := serveOllama(t, srv, "/api/chat", `{"model":"m","stream":false,"format":"json",
+		"options":{"temperature":0.1,"num_predict":64,"stop":["END"]},
+		"messages":[{"role":"system","content":"terse"},{"role":"user","content":"look","images":["iVBORw0KGgo="]},
+			{"role":"assistant","content":"ok"},{"role":"user","content":"again"}]}`, HandlerOptions{})
+	var resp ChatResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Message.Content != "Hello" || resp.EvalCount != 3 {
+		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
+	}
+	got, _ := json.Marshal(srv.LastRequest(t).Body)
+	for _, want := range []string{
+		`"temperature":0.1`, `"max_tokens":64`, `"stop":["END"]`, `"response_format":{"type":"json_object"}`,
+		`{"content":"terse","role":"system"}`, `{"content":"ok","role":"assistant"}`,
+		`"url":"data:image/png;base64,iVBORw0KGgo="`,
+	} {
+		if !strings.Contains(string(got), want) {
+			t.Fatalf("request lacks %s: %s", want, got)
+		}
+	}
+}
+
+func TestGenerate_SystemAndPrompt(t *testing.T) {
+	srv := textServer(t)
+	rec := serveOllama(t, srv, "/api/generate", `{"model":"m","stream":false,"system":"terse","prompt":"hi"}`, HandlerOptions{})
+	var resp GenerateResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Response != "Hello" || resp.PromptEvalCount != 12 {
+		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
+	}
+	got, _ := json.Marshal(srv.LastRequest(t).Body["messages"])
+	if string(got) != `[{"content":"terse","role":"system"},{"content":"hi","role":"user"}]` {
+		t.Fatalf("messages = %s", got)
+	}
+}
+
+func TestOllama_Failures(t *testing.T) {
+	tests := []struct {
+		name, path, body string
+		respond          http.HandlerFunc
+		status           int
+		errLine          string
+	}{
+		{
+			name: "rejection before output uses HTTP status", path: "/api/chat",
+			body: `{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+			respond: func(w http.ResponseWriter, r *http.Request) {
+				copilottest.Error(w, http.StatusTooManyRequests, "rate_limited", "slow down")
+			},
+			status: http.StatusTooManyRequests,
+		},
+		{
+			name: "failure after output ends stream", path: "/api/chat",
+			body: `{"model":"m","messages":[{"role":"user","content":"hi"}]}`,
+			respond: func(w http.ResponseWriter, r *http.Request) {
+				copilottest.SSE(w, `{"choices":[{"index":0,"delta":{"content":"par"}}]}`, `{"error":{"message":"upstream broke"}}`)
+			},
+			status: http.StatusOK, errLine: "upstream broke",
+		},
+		{
+			name: "buffered timeout", path: "/api/generate",
+			body: `{"model":"m","prompt":"hi","stream":false}`,
+			respond: func(w http.ResponseWriter, r *http.Request) {
+				copilottest.SSE(w, `{"choices":[{"index":0,"delta":{"content":"slow"}}]}`)
+				<-r.Context().Done()
+			},
+			status: http.StatusGatewayTimeout,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("m")}, tt.respond)
+			rec := serveOllama(t, srv, tt.path, tt.body, HandlerOptions{CompletionTimeout: 200 * time.Millisecond})
+			if rec.Code != tt.status || strings.Contains(rec.Body.String(), `"done":true`) {
+				t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
+			}
+			if tt.errLine != "" {
+				lines := ndjsonLines(t, rec.Body.String())
+				if msg, _ := lines[len(lines)-1]["error"].(string); !strings.Contains(msg, tt.errLine) {
+					t.Fatalf("last line = %v", lines[len(lines)-1])
+				}
 			}
 		})
 	}
