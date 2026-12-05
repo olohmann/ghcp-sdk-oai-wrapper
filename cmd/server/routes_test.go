@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/config"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot/copilottest"
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/discovery"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/middleware"
 )
 
@@ -28,6 +30,8 @@ func TestRoutes_AllSurfacesOnOnePort(t *testing.T) {
 		{"GET", "/", "", false, 200, "Ollama is running"},
 		{"GET", "/healthz", "", false, 200, "ok"},
 		{"GET", "/api/version", "", false, 200, "version"},
+		{"GET", "/models", "", false, 200, "<code>m</code>"},
+		{"GET", "/openapi.json", "", false, 200, `"openapi": "3.1.0"`},
 		{"GET", "/nope", "", true, 404, ""},
 		{"GET", "/v1/models", "", false, 401, ""},
 		{"GET", "/v1/models", "", true, 200, `"id":"m"`},
@@ -43,6 +47,50 @@ func TestRoutes_AllSurfacesOnOnePort(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		if rec.Code != c.status || !strings.Contains(rec.Body.String(), c.contains) {
 			t.Errorf("%s %s: %d %s", c.method, c.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// Every route is described in the OpenAPI spec, every described path is
+// served, and the spec marks exactly the public paths as needing no key.
+func TestRoutes_DescribedInOpenAPI(t *testing.T) {
+	var spec struct {
+		Paths map[string]map[string]struct {
+			Security *[]any `json:"security"`
+		} `json:"paths"`
+	}
+	if err := json.Unmarshal(discovery.OpenAPISpec("test"), &spec); err != nil {
+		t.Fatal(err)
+	}
+	served := map[string]bool{}
+	for _, r := range routeTable(nil, &config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil))) {
+		method, path, found := strings.Cut(r.pattern, " ")
+		if !found {
+			method, path = "", method
+		}
+		path = strings.TrimSuffix(path, "{$}")
+		served[path] = true
+		ops, ok := spec.Paths[path]
+		if !ok {
+			t.Errorf("route %s is not in the OpenAPI spec", r.pattern)
+			continue
+		}
+		if _, ok := ops[strings.ToLower(method)]; method != "" && !ok {
+			t.Errorf("route %s: spec lacks %s", r.pattern, method)
+		}
+		public := false
+		for _, p := range publicPaths {
+			public = public || p == path
+		}
+		for m, op := range ops {
+			if specPublic := op.Security != nil && len(*op.Security) == 0; specPublic != public {
+				t.Errorf("%s %s: spec public = %t, server public = %t", m, path, specPublic, public)
+			}
+		}
+	}
+	for path := range spec.Paths {
+		if !served[path] {
+			t.Errorf("spec path %s is not served", path)
 		}
 	}
 }
