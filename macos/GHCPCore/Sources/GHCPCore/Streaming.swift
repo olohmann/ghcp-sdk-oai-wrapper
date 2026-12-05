@@ -86,13 +86,13 @@ public struct ActivityLog: Sendable {
 }
 
 /// Builds the environment for the supervised server: a minimal allow-list of
-/// inherited variables (never GitHub tokens, so the Copilot CLI uses the
-/// user's own `copilot login`), loopback binding and the admin settings.
+/// inherited variables (never GitHub tokens, so the server uses the user's own
+/// `gh` login, found at `ghPath`), loopback binding and the admin settings.
 public enum ProxyEnvironment {
     static let inheritedKeys = ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", "LC_ALL", "SHELL"]
 
     public static func build(inherited: [String: String], port: Int, mode: String, logLevel: String,
-                             defaultModel: String, apiKey: String, adminToken: String, cliPath: String) -> [String: String] {
+                             defaultModel: String, apiKey: String, adminToken: String, ghPath: String?) -> [String: String] {
         var env: [String: String] = [:]
         for key in inheritedKeys { if let v = inherited[key] { env[key] = v } }
         env["PATH"] = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -102,7 +102,7 @@ public enum ProxyEnvironment {
         env["LOG_LEVEL"] = logLevel
         env["ADMIN_ADDR"] = "127.0.0.1:0"
         env["ADMIN_TOKEN"] = adminToken
-        env["COPILOT_CLI_PATH"] = cliPath
+        if let ghPath { env["GH_PATH"] = ghPath }
         env["EXIT_WITH_PARENT"] = "true"
         if !defaultModel.isEmpty { env["DEFAULT_MODEL"] = defaultModel }
         if !apiKey.isEmpty { env["API_KEY"] = apiKey }

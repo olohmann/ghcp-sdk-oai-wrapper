@@ -57,7 +57,7 @@ struct MenuBarView: View {
                     account(h)
                 } else if model.connected {
                     HStack {
-                        Text(h.authMessage ?? "Not signed in to GitHub Copilot.")
+                        Text(h.authError.map { "Copilot unavailable: \($0)" } ?? "Not signed in to GitHub.")
                             .font(.callout).foregroundStyle(.secondary)
                         Spacer()
                         Button("Sign In…") { model.signIn() }

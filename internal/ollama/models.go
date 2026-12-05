@@ -19,7 +19,11 @@ func Tags(client *wrapper.Client, logger *slog.Logger) http.HandlerFunc {
 		models, err := client.ListModels(r.Context())
 		if err != nil {
 			logger.Error("failed to list models", "error", err)
-			WriteError(w, http.StatusInternalServerError, "failed to list models")
+			if e, ok := wrapper.AsError(err); ok && e.Status == http.StatusUnauthorized {
+				WriteError(w, e.Status, e.Message)
+				return
+			}
+			WriteError(w, http.StatusBadGateway, "failed to list models")
 			return
 		}
 

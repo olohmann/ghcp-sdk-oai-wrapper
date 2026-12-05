@@ -24,14 +24,16 @@ type Quota struct {
 // field is best-effort: failures are reported in the error fields rather
 // than failing the snapshot.
 type Health struct {
-	CheckedAt     time.Time        `json:"checked_at"`
-	Authenticated bool             `json:"authenticated"`
-	Login         string           `json:"login,omitempty"`
-	AuthType      string           `json:"auth_type,omitempty"`
-	Host          string           `json:"host,omitempty"`
-	Quota         map[string]Quota `json:"quota,omitempty"`
-	ModelCount    int              `json:"model_count"`
-	AuthError     string           `json:"auth_error,omitempty"`
+	CheckedAt     time.Time `json:"checked_at"`
+	Authenticated bool      `json:"authenticated"`
+	Login         string    `json:"login,omitempty"`
+	AuthType      string    `json:"auth_type,omitempty"`
+	Host          string    `json:"host,omitempty"`
+	// AuthMessage explains a missing sign-in; AuthError reports failures.
+	AuthMessage string           `json:"auth_message,omitempty"`
+	Quota       map[string]Quota `json:"quota,omitempty"`
+	ModelCount  int              `json:"model_count"`
+	AuthError   string           `json:"auth_error,omitempty"`
 }
 
 type healthCache struct {
@@ -93,16 +95,27 @@ func (c *Client) refreshHealth(ctx context.Context) (Health, error) {
 	// The result is cached, so a caller's cancellation must not poison it.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), healthTimeout)
 	defer cancel()
+	// A health refresh, e.g. after signing in, retries the token lookup now.
+	c.tokens.retry()
 	h := Health{CheckedAt: time.Now(), AuthType: c.tokens.source()}
 
 	var user copilotUser
 	err := c.getGitHub(ctx, "/copilot_internal/user", &user)
-	if err != nil {
+	if e, ok := AsError(err); ok && e.Code == "not_signed_in" {
+		h.AuthMessage = "Not signed in to GitHub. Sign in with `gh auth login` or set GITHUB_TOKEN."
+	} else if err != nil {
 		h.AuthError = err.Error()
 	} else {
 		h.Authenticated = true
 		h.Login = user.Login
 		c.setAPIBase(user.Endpoints.API)
+		// After signing in, load a missing catalog without waiting out the
+		// retry backoff of the failed attempts.
+		c.catalogMu.Lock()
+		if c.catalog == nil {
+			c.catalogTried = time.Time{}
+		}
+		c.catalogMu.Unlock()
 		h.Quota = map[string]Quota{}
 		for name, s := range user.QuotaSnapshots {
 			used := s.Entitlement - s.Remaining

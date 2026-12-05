@@ -40,11 +40,10 @@ struct SampleData {
         return [
             "version": "1.1.0", "mode": "openai", "listen_addr": "127.0.0.1:8080", "pid": 48213,
             "started_at": iso(startedAt), "uptime_seconds": Int(now.timeIntervalSince(startedAt)),
-            "parked_sessions": 1, "in_flight": 1,
+            "parked_sessions": 0, "in_flight": 1,
             "health": [
                 "checked_at": iso(now.addingTimeInterval(-42)),
-                "cli_version": "1.0.112", "protocol_version": 3,
-                "authenticated": true, "login": "octocat", "auth_type": "user", "host": "https://github.com",
+                "authenticated": true, "login": "octocat", "auth_type": "gh auth token", "host": "api.githubcopilot.com",
                 "model_count": catalog.count,
                 "quota": [
                     "premium_interactions": ["entitlement": 300, "used": 87, "remaining_percentage": 71.0,

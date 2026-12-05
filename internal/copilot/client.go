@@ -120,9 +120,12 @@ func (c *Client) Start(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, metadataTimeout)
 	defer cancel()
 	if _, err := c.tokens.token(ctx); err != nil {
-		return err
+		// Stay up: requests report the missing sign-in, and signing in
+		// later needs no restart.
+		c.logger.Warn("not signed in to GitHub; requests fail until you sign in", "error", err)
+	} else {
+		c.logger.Info("Copilot authentication configured", "source", c.tokens.source())
 	}
-	c.logger.Info("Copilot authentication configured", "source", c.tokens.source())
 	if _, err := c.refreshHealth(ctx); err != nil {
 		c.logger.Warn("Copilot account lookup failed; using the default API endpoint", "api", c.apiBase(), "error", err)
 	} else {

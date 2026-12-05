@@ -15,10 +15,17 @@ cask "copilot-model-bridge" do
   auto_updates true
   depends_on arch: :arm64
   depends_on macos: :golden_gate
+  depends_on formula: "gh"
 
   app "Copilot Model Bridge.app"
 
   uninstall quit: "io.lohmann.copilot-model-bridge"
+
+  caveats <<~EOS
+    Copilot Model Bridge uses your GitHub CLI login. Sign in with
+      gh auth login
+    or choose Sign In… in the app's menu.
+  EOS
 
   zap trash: [
     "~/Library/Application Support/io.lohmann.copilot-model-bridge",

@@ -77,9 +77,9 @@
                 </article>
                 <article>
                     <h3>Your Copilot sign-in &amp; quota</h3>
-                    <p>No token to paste: it uses your own <code>copilot login</code> through
-                        the bundled, unmodified Copilot CLI. Your account and premium-request
-                        quota stay visible, with alerts for sign-out and low quota.</p>
+                    <p>No token to paste: it uses your own GitHub CLI (<code>gh</code>) sign-in.
+                        Your account and premium-request quota stay visible, with alerts for
+                        sign-out and low quota.</p>
                 </article>
                 <article>
                     <h3>Private by design</h3>
@@ -144,9 +144,10 @@ brew install --cask olohmann/tap/copilot-model-bridge</code></pre>
             <p class="small">Latest version: <span id="latest-version">v1.1.0</span><span id="release-date"></span>.
                 See all <a href="https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases">releases and release notes</a>.</p>
             <h3>First run</h3>
-            <p>If the menu shows <em>Not signed in</em>, click <strong>Sign In…</strong>.
-                Terminal opens and runs the bundled <code>copilot login</code>; afterwards,
-                click <strong>Refresh</strong>.</p>
+            <p>The app needs the <a href="https://cli.github.com/">GitHub CLI</a>; the Homebrew
+                cask installs it, otherwise run <code>brew install gh</code>. If the menu shows
+                <em>Not signed in</em>, click <strong>Sign In…</strong>. Terminal opens and runs
+                <code>gh auth login</code>; the app picks up the sign-in automatically.</p>
         </section>
 
         <section id="connect" aria-labelledby="connect-title">
@@ -195,9 +196,8 @@ print(resp.choices[0].message.content)</code></pre>
         <section class="faq" aria-labelledby="faq-title">
             <h2 id="faq-title">A few things to know</h2>
             <h3>What leaves my Mac?</h3>
-            <p>Only your requests to GitHub Copilot, sent with your own sign-in through the
-                bundled, unmodified official Copilot CLI, and Sparkle's update checks against
-                GitHub releases. The local API listens on 127.0.0.1, so other devices can't
+            <p>Only your requests to GitHub Copilot, sent with your own GitHub CLI sign-in,
+                and Sparkle's update checks against GitHub releases. The local API listens on 127.0.0.1, so other devices can't
                 reach it. Copilot Model Bridge adds no analytics of its own.</p>
             <h3>Is this an official GitHub product?</h3>
             <p>No. Copilot Model Bridge is an independent, open-source project. It is not

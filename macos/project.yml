@@ -57,7 +57,7 @@ targets:
         PRODUCT_NAME: "Copilot Model Bridge"
         PRODUCT_MODULE_NAME: GHCP
         ENABLE_HARDENED_RUNTIME: YES
-        # Supervises helper processes and reads ~/.copilot: not sandboxed.
+        # Supervises the server, which runs the user's gh: not sandboxed.
         ENABLE_APP_SANDBOX: NO
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         SWIFT_STRICT_CONCURRENCY: complete
@@ -80,16 +80,15 @@ targets:
           set -euo pipefail
           SRC="${SRCROOT}/build/helpers"
           DST="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Helpers"
-          if [ ! -x "${SRC}/ghcp-server" ] || [ ! -x "${SRC}/copilot" ]; then
+          if [ ! -x "${SRC}/ghcp-server" ]; then
             echo "error: helpers missing; run macos/scripts/fetch-helpers.sh first" >&2
             exit 1
           fi
+          # Start clean so helpers from older builds are never shipped.
+          rm -rf "${DST}"
           mkdir -p "${DST}"
           ditto "${SRC}/ghcp-server" "${DST}/ghcp-server"
-          # GitHub's Developer ID signature on the Copilot CLI is kept as-is.
-          ditto "${SRC}/copilot" "${DST}/copilot"
           IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:--}"
           codesign --force --options runtime --sign "${IDENTITY}" \
             $( [ "${IDENTITY}" = "-" ] && echo "--timestamp=none" || echo "--timestamp" ) \
             --identifier io.lohmann.copilot-model-bridge.server "${DST}/ghcp-server"
-          codesign --verify --strict "${DST}/copilot"

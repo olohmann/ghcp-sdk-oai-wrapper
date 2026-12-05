@@ -42,7 +42,7 @@ Both modes share the same backend via `internal/copilot.Client.ChatCompletion()`
 - Structured logging with `log/slog` (JSON output)
 - Configuration via env vars; CLI flags (`--host`, `--port`, `--mode`, `--default-model`) override env vars
 - `internal/observe` records request metadata only (never prompts/responses/tool arguments); `internal/admin` is loopback-only and requires both `ADMIN_ADDR` and `ADMIN_TOKEN`
-- macOS app "Copilot Model Bridge" lives in `macos/` (SwiftUI + `GHCPCore` package, XcodeGen, Sparkle updates). Run `make mac-test`; the Raycast integration is opt-in and must not read/write Raycast files while disabled
+- macOS app "Copilot Model Bridge" lives in `macos/` (SwiftUI + `GHCPCore` package, XcodeGen, Sparkle updates). The app signs in through the user's GitHub CLI (`gh`, found via the login shell and passed as `GH_PATH`); it bundles only `ghcp-server`. Run `make mac-test`; the Raycast integration is opt-in and must not read/write Raycast files while disabled
 - macOS release is local, after the tag's release.yml run: `macos/scripts/release.sh X.Y.Z` (signs, notarizes, uploads DMG/zip/appcast, updates `olohmann/homebrew-tap`). Never ship a tag without running it, or Sparkle's latest appcast disappears. See `docs/macos-release.md`
 - Landing page: `site/` → GitHub Pages (`pages.yml`), domain copilot-model-bridge.lohmann.io; screenshots via `macos/scripts/render-screenshots.sh`
 - Requests without a `model` use `DEFAULT_MODEL` (default `claude-haiku-5.5`)

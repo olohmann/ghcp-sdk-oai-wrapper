@@ -143,4 +143,4 @@ jobs:
         run: |
           APP="macos/build/Copilot Model Bridge.app/Contents/Helpers"
           "$APP/ghcp-server" --version
-          codesign --verify --strict "$APP/copilot"
+          test ! -e "$APP/copilot"

@@ -2,6 +2,8 @@ package copilot
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -197,5 +199,86 @@ func TestModels_ForcedRefreshSeesNewModelInStaleCatalog(t *testing.T) {
 	c.catalogMu.Unlock()
 	if m, listed, err := c.lookupModel(context.Background(), "new"); err != nil || !listed || !m.Supports("/responses") {
 		t.Fatalf("new model not found after refresh: %+v %t %v", m, listed, err)
+	}
+}
+
+func TestSignedOut_StartsAndRecoversAfterSignIn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/copilot_internal/user":
+			w.Write([]byte(`{"login":"octocat"}`))
+		case "/models":
+			w.Write([]byte(`{"data":[{"id":"m","model_picker_enabled":true,"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}}]}`))
+		default:
+			w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		}
+	}))
+	defer srv.Close()
+	var signedIn atomic.Bool
+	var lookups atomic.Int32
+	c := NewClient(Options{
+		APIURL: srv.URL, GitHubAPIURL: srv.URL, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		tokenCommand: func(context.Context) (string, error) {
+			lookups.Add(1)
+			if !signedIn.Load() {
+				return "", errors.New("gh: not logged in")
+			}
+			return "token", nil
+		},
+	})
+	if err := c.Start(context.Background()); err != nil {
+		t.Fatalf("start must not fail when signed out: %v", err)
+	}
+	body := map[string]json.RawMessage{"model": json.RawMessage(`"m"`), "messages": json.RawMessage(`[{"role":"user","content":"hi"}]`)}
+	for range 3 {
+		_, err := c.ChatCompletion(context.Background(), body)
+		if e, ok := AsError(err); !ok || e.Status != http.StatusUnauthorized || e.Code != "not_signed_in" {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	if _, err := c.ListModels(context.Background()); err == nil {
+		t.Fatal("models listed while signed out")
+	}
+	if h := c.Health(context.Background(), false); h.Authenticated || h.AuthMessage == "" || h.AuthError != "" {
+		t.Fatalf("health = %+v", h)
+	}
+	if n := lookups.Load(); n > 2 {
+		t.Fatalf("gh ran %d times while signed out; failures should be reused", n)
+	}
+
+	signedIn.Store(true)
+	if h := c.Health(context.Background(), true); !h.Authenticated {
+		t.Fatalf("health after sign-in = %+v", h)
+	}
+	stream, err := c.ChatCompletion(context.Background(), body)
+	if err != nil {
+		t.Fatalf("completion after sign-in: %v", err)
+	}
+	stream.Close()
+	if models, err := c.ListModels(context.Background()); err != nil || len(models) != 1 {
+		t.Fatalf("models after sign-in: %v %v", models, err)
+	}
+}
+
+func TestToken_CancelledRequestDoesNotCacheSignOut(t *testing.T) {
+	var calls atomic.Int32
+	s := newTokenSource("", func(ctx context.Context) (string, error) {
+		calls.Add(1)
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return "token", nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if tok, err := s.token(ctx); err != nil || tok != "token" {
+		t.Fatalf("a cancelled request must not abort the gh lookup: %q %v", tok, err)
+	}
+}
+
+func TestGHPath_PrefersGHPath(t *testing.T) {
+	t.Setenv("GH_PATH", "/custom/gh")
+	if p, err := ghPath(); err != nil || p != "/custom/gh" {
+		t.Fatalf("ghPath = %q, %v", p, err)
 	}
 }

@@ -48,8 +48,8 @@ ditto "build/dd/Build/Products/Release/${APP_NAME}" "${APP}"
 # Xcode's "Embed & Sign" only re-signs Sparkle.framework itself; its nested
 # helpers keep Sparkle's ad-hoc signatures, which notarization rejects. Re-sign
 # them inside-out (per Sparkle's docs, no --deep so Downloader.xpc keeps its
-# entitlements), then the app. Contents/Helpers is not re-signed, so the
-# Copilot CLI keeps GitHub's signature.
+# entitlements), then the app. Contents/Helpers is not re-signed, so
+# ghcp-server keeps the identifier set in the build phase.
 IDENTITY="${DEVELOPER_ID:--}"
 if [ "${IDENTITY}" = "-" ]; then
   SIGN_OPTS=(--timestamp=none)
@@ -67,7 +67,7 @@ sign "${FW}"
 sign --entitlements "${MAC}/GHCP/GHCP.entitlements" "${APP}"
 
 codesign --verify --deep --strict --verbose=1 "${APP}"
-codesign --verify --strict "${APP}/Contents/Helpers/copilot"
+codesign --verify --strict "${APP}/Contents/Helpers/ghcp-server"
 
 INFO="${APP}/Contents/Info.plist"
 for key in SUFeedURL SUPublicEDKey; do

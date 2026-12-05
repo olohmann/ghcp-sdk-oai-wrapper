@@ -81,6 +81,8 @@ permission. Classic `ghp_` tokens are not accepted by Copilot.
 
 Requires **Go 1.26.11+**. Without `GITHUB_TOKEN`, the server uses the token of the
 [GitHub CLI](https://cli.github.com/) (`gh auth login` once; the server runs `gh auth token`).
+It finds `gh` through `GH_PATH`, `PATH`, or the Homebrew locations. Without a token the server
+still starts: requests return **401** until you sign in, and no restart is needed afterwards.
 
 ```bash
 make build                      # → bin/ghcp-sdk-oai-wrapper
@@ -123,6 +125,7 @@ Use `GET /v1/models` to list the model IDs available to your Copilot account.
 | `DEFAULT_MODEL` | `--default-model` | `claude-haiku-5.5` | Model used when a request omits `model` |
 | `API_KEY` | | *(empty)* | Bearer token required from clients; auth is disabled when empty |
 | `GITHUB_TOKEN` | | *(empty)* | GitHub token for Copilot; when empty, `gh auth token` is used |
+| `GH_PATH` | | *(auto)* | Path to the GitHub CLI; defaults to `gh` on `PATH`, then the Homebrew locations |
 | `LOG_LEVEL` | | `info` | `debug`, `info`, `warn`, or `error` |
 | `COMPLETION_TIMEOUT` | | `5m` | Total budget of one chat request, to the last byte (both modes) |
 | `SSE_KEEPALIVE_INTERVAL` | | `15s` | Silence before an OpenAI stream gets a `: keepalive` comment; `0` disables |
@@ -281,11 +284,7 @@ Usage is omitted when Copilot reports none.
 
 ## 🍏 Copilot Model Bridge for macOS
 
-> On branch `feature/direct-http`, the app is not yet adapted: its sign-in goes through the
-> bundled Copilot CLI, which this server no longer uses. The server needs `GITHUB_TOKEN` or a
-> `gh auth login`. Use the app with `main`.
-
-**Your Copilot models, one click away on your Mac.** Copilot Model Bridge runs the proxy from the menu bar. You don't need Docker or a token: it uses your own Copilot sign-in, serves `http://127.0.0.1:8080/v1`, and shows every request as it happens.
+**Your Copilot models, one click away on your Mac.** Copilot Model Bridge runs the proxy from the menu bar. You don't need Docker or a token: it uses your [GitHub CLI](https://cli.github.com/) (`gh`) sign-in, serves `http://127.0.0.1:8080/v1`, and shows every request as it happens.
 
 <p align="center">
   <picture>
@@ -307,12 +306,12 @@ brew install --cask olohmann/tap/copilot-model-bridge
 Or grab the signed, notarized DMG from the [latest release](https://github.com/olohmann/ghcp-sdk-oai-wrapper/releases/latest). It needs macOS 27+ on Apple silicon. More at **[copilot-model-bridge.lohmann.io](https://copilot-model-bridge.lohmann.io/)**.
 
 - ⚡ **Live activity:** client, model, latency, time to first token, tool calls, tokens and errors for every request, with per-model p50/p95 latency.
-- 🔐 **Local and private:** listens on `127.0.0.1` only, runs GitHub's own signed Copilot CLI, and keeps metadata only in memory. Prompts and responses are never recorded.
+- 🔐 **Local and private:** listens on `127.0.0.1` only, uses your own `gh` login (the token is never stored by the app), and keeps metadata only in memory. Prompts and responses are never recorded.
 - 📊 **Copilot at a glance:** your account, premium-request quota, and alerts for sign-out, crashes and low quota.
 - 🪄 **Raycast, if you want it:** an opt-in integration adds a "GitHub Copilot (local)" provider built from your live model catalog. It shows a diff and asks before writing, and it only ever touches its own block.
 - 🔄 **Always current:** Sparkle checks for EdDSA-signed updates once a day.
 
-*First run:* if the menu shows **Not signed in**, click **Sign In…**. That runs the bundled `copilot login` in Terminal. Logs are in `~/Library/Logs/CopilotModelBridge/`. Unofficial project, not affiliated with GitHub.
+*First run:* the app needs the GitHub CLI. The Homebrew cask installs it; with the DMG, run `brew install gh` (or install it [another way](https://cli.github.com/)). If the menu shows **Not signed in**, click **Sign In…**: Terminal runs `gh auth login`, and the app picks up the sign-in automatically. Logs are in `~/Library/Logs/CopilotModelBridge/`. Unofficial project, not affiliated with GitHub.
 
 ## 🪄 Raycast
 

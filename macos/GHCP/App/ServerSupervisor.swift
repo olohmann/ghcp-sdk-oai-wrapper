@@ -2,9 +2,9 @@ import Foundation
 import GHCPCore
 import Observation
 
-/// Launches and supervises the bundled `ghcp-server` (which in turn starts the
-/// bundled Copilot CLI). Restarts it with exponential backoff after crashes;
-/// a busy port is reported instead of retried.
+/// Launches and supervises the bundled `ghcp-server`, which authenticates with
+/// the user's GitHub CLI login. Restarts it with exponential backoff after
+/// crashes; a busy port is reported instead of retried.
 @MainActor @Observable
 final class ServerSupervisor {
     enum State: Equatable {
@@ -31,6 +31,7 @@ final class ServerSupervisor {
     private var backoff = RestartBackoff()
     private var wantRunning = false
     private var signature: LaunchSignature?
+    private var ghPath: String?
     private var restartTask: Task<Void, Never>?
 
     /// Exit code the server uses when its listen address is already taken.
@@ -40,8 +41,10 @@ final class ServerSupervisor {
         Bundle.main.bundleURL.appending(path: "Contents/Helpers")
     }
 
-    func start(_ signature: LaunchSignature) {
+    /// Starts the server; `ghPath` is the GitHub CLI it should take the token from.
+    func start(_ signature: LaunchSignature, ghPath: String?) {
         self.signature = signature
+        self.ghPath = ghPath
         wantRunning = true
         backoff.reset()
         launch()
@@ -56,10 +59,6 @@ final class ServerSupervisor {
         adminURL = nil
     }
 
-    func restart(_ signature: LaunchSignature) {
-        stop()
-        start(signature)
-    }
 
     /// Called when the admin API answered, i.e. the server is fully up.
     func markRunning() {
@@ -75,9 +74,8 @@ final class ServerSupervisor {
         guard let signature else { return }
         if let running = process, running.isRunning { return }
         let server = Self.helpersURL.appending(path: "ghcp-server")
-        let cli = Self.helpersURL.appending(path: "copilot")
-        for helper in [server, cli] where !FileManager.default.isExecutableFile(atPath: helper.path) {
-            state = .missingHelpers(helper.lastPathComponent)
+        guard FileManager.default.isExecutableFile(atPath: server.path) else {
+            state = .missingHelpers(server.lastPathComponent)
             return
         }
 
@@ -88,7 +86,7 @@ final class ServerSupervisor {
 
         let p = Process()
         p.executableURL = server
-        p.environment = Self.environment(for: signature, token: adminToken, cli: cli)
+        p.environment = Self.environment(for: signature, token: adminToken, ghPath: ghPath)
         p.currentDirectoryURL = FileManager.default.temporaryDirectory
         let out = Pipe()
         p.standardOutput = out
@@ -156,7 +154,7 @@ final class ServerSupervisor {
 
     private func terminate() {
         guard let p = process, p.isRunning else { process = nil; return }
-        p.terminate() // SIGTERM: graceful shutdown of server and CLI
+        p.terminate() // SIGTERM: graceful shutdown
         let pid = p.processIdentifier
         Task.detached {
             try? await Task.sleep(for: .seconds(10))
@@ -165,10 +163,10 @@ final class ServerSupervisor {
         process = nil
     }
 
-    static func environment(for s: LaunchSignature, token: String, cli: URL) -> [String: String] {
+    static func environment(for s: LaunchSignature, token: String, ghPath: String?) -> [String: String] {
         ProxyEnvironment.build(inherited: ProcessInfo.processInfo.environment, port: s.port, mode: s.mode,
                                logLevel: s.logLevel, defaultModel: s.defaultModel, apiKey: s.apiKey,
-                               adminToken: token, cliPath: cli.path)
+                               adminToken: token, ghPath: ghPath)
     }
 
     static func randomToken() -> String {

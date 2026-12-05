@@ -340,16 +340,48 @@ import Testing
             inherited: ["HOME": "/Users/me", "PATH": "/usr/bin", "GITHUB_TOKEN": "ghp_x", "GH_TOKEN": "y",
                         "COPILOT_GITHUB_TOKEN": "z", "API_KEY": "leak", "HTTP_PROXY": "http://p"],
             port: 8080, mode: "openai", logLevel: "info", defaultModel: "", apiKey: "",
-            adminToken: "tok", cliPath: "/App/Helpers/copilot")
+            adminToken: "tok", ghPath: "/opt/homebrew/bin/gh")
         #expect(env["HOST"] == "127.0.0.1" && env["PORT"] == "8080" && env["ADMIN_ADDR"] == "127.0.0.1:0")
-        #expect(env["ADMIN_TOKEN"] == "tok" && env["COPILOT_CLI_PATH"] == "/App/Helpers/copilot")
+        #expect(env["ADMIN_TOKEN"] == "tok" && env["GH_PATH"] == "/opt/homebrew/bin/gh" && env["COPILOT_CLI_PATH"] == nil)
         #expect(env["HOME"] == "/Users/me" && env["EXIT_WITH_PARENT"] == "true")
         for leaked in ["GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN", "API_KEY", "HTTP_PROXY", "DEFAULT_MODEL"] {
             #expect(env[leaked] == nil, "\(leaked) must not be passed through")
         }
         let withKey = ProxyEnvironment.build(inherited: [:], port: 1, mode: "ollama", logLevel: "debug",
-                                             defaultModel: "gpt-6-sol", apiKey: "k", adminToken: "t", cliPath: "c")
+                                             defaultModel: "gpt-6-sol", apiKey: "k", adminToken: "t", ghPath: nil)
         #expect(withKey["API_KEY"] == "k" && withKey["DEFAULT_MODEL"] == "gpt-6-sol" && withKey["PATH"] != nil)
+        #expect(withKey["GH_PATH"] == nil)
+    }
+}
+
+@Suite struct GitHubCLITests {
+    @Test func prefersKnownPathsThenPathThenLoginShell() {
+        var shellAsked = false
+        let homebrew = GitHubCLI.locate(environment: ["PATH": "/usr/bin"],
+                                        isExecutable: { $0 == "/opt/homebrew/bin/gh" },
+                                        loginShellLookup: { shellAsked = true; return nil })
+        #expect(homebrew == "/opt/homebrew/bin/gh" && !shellAsked)
+
+        let onPath = GitHubCLI.locate(environment: ["PATH": "/usr/bin:/custom/bin"],
+                                      isExecutable: { $0 == "/custom/bin/gh" }, loginShellLookup: { nil })
+        #expect(onPath == "/custom/bin/gh")
+
+        let mise = "/Users/me/.local/share/mise/installs/gh/2.0/bin/gh"
+        let fromShell = GitHubCLI.locate(environment: ["PATH": "/usr/bin"],
+                                         isExecutable: { $0 == mise }, loginShellLookup: { mise })
+        #expect(fromShell == mise)
+    }
+
+    @Test func missingOrBogusShellAnswerIsNil() {
+        #expect(GitHubCLI.locate(environment: [:], isExecutable: { _ in false }, loginShellLookup: { nil }) == nil)
+        // An alias or function name from the shell is not an executable path.
+        #expect(GitHubCLI.locate(environment: [:], isExecutable: { (_: String) in true }, loginShellLookup: { "gh" })
+                == "/opt/homebrew/bin/gh")
+        #expect(GitHubCLI.locate(environment: [:], isExecutable: { $0 == "gh" }, loginShellLookup: { "gh" }) == nil)
+    }
+
+    @Test func loginShellFindsSystemCommand() {
+        #expect(GitHubCLI.loginShellCommandPath("ls") == "/bin/ls")
     }
 }
 
@@ -402,5 +434,16 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         var received: [ActivityEvent] = []
         for try await e in client().events() { received.append(e) }
         #expect(received.count == 2 && received[0].record.client == "Raycast")
+    }
+}
+
+@Suite struct GitHubCLIShellTests {
+    /// A background process started by the shell keeps stdout open; the lookup
+    /// must still return promptly.
+    @Test func backgroundProcessDoesNotBlockLookup() {
+        let start = Date()
+        let result = GitHubCLI.loginShellCommandPath("ls; (sleep 30 &)", timeout: 5)
+        #expect(Date().timeIntervalSince(start) < 5)
+        #expect(result == "/bin/ls")
     }
 }

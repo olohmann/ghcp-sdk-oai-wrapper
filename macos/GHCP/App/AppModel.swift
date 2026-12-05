@@ -28,11 +28,16 @@ final class AppModel {
     private(set) var catalog: [CatalogModel] = []
     private(set) var connected = false
     private(set) var appliedSignature: LaunchSignature?
+    /// The GitHub CLI the server takes its token from; nil when not found.
+    private(set) var ghPath: String?
 
     private var client: AdminClient?
     private var connectionTask: Task<Void, Never>?
     private var lastNotified: [String: Date] = [:]
     private var wasAuthenticated: Bool?
+    /// Invalidates a pending start when the server is stopped or restarted.
+    private var startGeneration = 0
+    private var signInWatch: Task<Void, Never>?
 
     private init() {
         settings = AppSettings()
@@ -66,13 +71,33 @@ final class AppModel {
 
     var isRunning: Bool { supervisor.state == .starting || supervisor.state == .running || supervisor.restartAt != nil }
 
+    /// Finds the GitHub CLI (which may ask the login shell, off the main
+    /// thread), then starts the server.
     func startServer() {
         appliedSignature = settings.launchSignature
-        supervisor.start(settings.launchSignature)
-        watchAdminURL()
+        startGeneration += 1
+        let generation = startGeneration
+        Task {
+            let gh = await Self.locateGitHubCLI()
+            guard generation == startGeneration, let signature = appliedSignature else { return }
+            ghPath = gh
+            supervisor.start(signature, ghPath: gh)
+            watchAdminURL()
+        }
+    }
+
+    /// Runs the (blocking) lookup on a dispatch queue, not the Swift
+    /// concurrency pool.
+    nonisolated static func locateGitHubCLI() async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: GitHubCLI.locate())
+            }
+        }
     }
 
     func stopServer() {
+        startGeneration += 1
         connectionTask?.cancel()
         supervisor.stop()
         connected = false
@@ -97,7 +122,7 @@ final class AppModel {
         case let .missingHelpers(name): return .failed("Missing bundled helper: \(name)")
         case .running:
             guard let h = status?.health else { return .starting }
-            if !h.authenticated { return .degraded(h.authError == nil ? "Not signed in to GitHub Copilot" : "Copilot unavailable") }
+            if !h.authenticated { return .degraded(h.authError == nil ? "Not signed in to GitHub" : "Copilot unavailable") }
             if let q = h.primaryQuota?.bucket, !q.unlimited, q.remainingPercentage < 5 {
                 return .degraded("Copilot quota nearly exhausted")
             }
@@ -196,18 +221,31 @@ final class AppModel {
 
     // MARK: Sign-in, logs, clipboard
 
-    /// Opens Terminal running the bundled `copilot login`.
+    /// Signs in with the GitHub CLI: Terminal runs `gh auth login`, and the
+    /// app picks up the login once it completes. Without `gh`, explains how to
+    /// install it.
     func signIn() {
-        let cli = ServerSupervisor.helpersURL.appending(path: "copilot").path
+        Task {
+            guard let gh = await Self.locateGitHubCLI() else { return showGitHubCLIMissing() }
+            if gh != ghPath {
+                // The server was started without this gh; restart so it uses it.
+                restartServer()
+            }
+            runInTerminal(gh: gh)
+            watchForSignIn()
+        }
+    }
+
+    private func runInTerminal(gh: String) {
         let script = FileManager.default.temporaryDirectory.appending(path: "Copilot Model Bridge Sign In.command")
-        let escaped = cli.replacingOccurrences(of: "'", with: "'\\''")
+        let escaped = gh.replacingOccurrences(of: "'", with: "'\\''")
         let body = """
         #!/bin/zsh
         clear
-        echo "Signing in to GitHub Copilot for Copilot Model Bridge…"
-        '\(escaped)' login
+        echo "Signing in to GitHub for Copilot Model Bridge…"
+        '\(escaped)' auth login --hostname github.com --git-protocol https --web
         echo
-        echo "Done. Return to Copilot Model Bridge and click Refresh."
+        echo "Done. You can close this window; Copilot Model Bridge picks up the sign-in automatically."
         """
         do {
             try body.write(to: script, atomically: true, encoding: .utf8)
@@ -215,6 +253,49 @@ final class AppModel {
             NSWorkspace.shared.open(script)
         } catch {
             NSAlert(error: error).runModal()
+        }
+    }
+
+    /// Refreshes Copilot health every few seconds until signed in, for up to
+    /// ten minutes.
+    private func watchForSignIn() {
+        signInWatch?.cancel()
+        signInWatch = Task { [weak self] in
+            for _ in 0..<200 {
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                guard let self else { return }
+                await self.refreshHealth()
+                if self.status?.health.authenticated == true {
+                    await self.refreshCatalog()
+                    return
+                }
+            }
+        }
+    }
+
+    private func showGitHubCLIMissing() {
+        let alert = NSAlert()
+        alert.messageText = "GitHub CLI required"
+        alert.informativeText = """
+        Copilot Model Bridge uses your GitHub CLI (gh) sign-in. Install it, for example with \
+        Homebrew, then click Check Again:
+
+            brew install gh
+        """
+        alert.addButton(withTitle: "Check Again")
+        alert.addButton(withTitle: "Copy “brew install gh”")
+        alert.addButton(withTitle: "Open cli.github.com")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate()
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            signIn()
+        case .alertSecondButtonReturn:
+            copy("brew install gh")
+        case .alertThirdButtonReturn:
+            NSWorkspace.shared.open(URL(string: "https://cli.github.com/")!)
+        default:
+            break
         }
     }
 

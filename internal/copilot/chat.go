@@ -139,6 +139,9 @@ func (c *Client) ChatCompletion(ctx context.Context, body map[string]json.RawMes
 
 	initiator := initiatorOf(body)
 	m, listed, err := c.lookupModel(ctx, model)
+	if e, ok := AsError(err); ok && e.Status == http.StatusUnauthorized {
+		return nil, e
+	}
 	if err != nil {
 		c.logger.Warn("model catalog unavailable; using /chat/completions", "model", model, "error", err)
 	}

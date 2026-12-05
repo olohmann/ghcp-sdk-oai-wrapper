@@ -24,6 +24,10 @@ func Models(client modelLister, logger *slog.Logger) http.HandlerFunc {
 		models, err := client.ListModels(r.Context())
 		if err != nil {
 			logger.Error("failed to list models", "error", err)
+			if e, ok := copilot.AsError(err); ok && e.Status == http.StatusUnauthorized {
+				oai.WriteError(w, e.Status, e.Message, "authentication_error")
+				return
+			}
 			oai.WriteError(w, http.StatusBadGateway, "failed to list models", "server_error")
 			return
 		}

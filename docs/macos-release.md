@@ -173,5 +173,5 @@ soon. Revert the cask commit in `olohmann/homebrew-tap` too.
 
 ## Notes
 
-The bundled Copilot CLI keeps GitHub's own Developer ID signature (team `VEKTX9H2N7`).
-`fetch-helpers.sh` verifies that signature before the CLI is embedded, and `build-app.sh` never re-signs it.
+The app bundles only `ghcp-server`. It authenticates with the user's GitHub CLI (`gh`) login, which the app
+finds on the system and does not bundle; the Homebrew cask declares `depends_on formula: "gh"`.
