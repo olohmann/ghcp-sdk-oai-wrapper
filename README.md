@@ -272,6 +272,9 @@ Responses report the token usage Copilot reports for the request:
   Streams include it only when `stream_options.include_usage` is set.
 - Ollama: `prompt_eval_count` and `eval_count` on the final response.
 
+Prompt token counts include cached tokens. Token usage and cost are also exported as Prometheus
+metrics and recorded per request for the [admin API](docs/admin-api.md).
+
 Usage is omitted when Copilot reports none.
 
 </details>
@@ -408,7 +411,14 @@ The chart is also available in the repository at `charts/ghcp-sdk-oai-wrapper/`.
 | `http_requests_in_flight` | Gauge | — |
 | `copilot_chat_completions_total` | Counter | model, stream, status |
 | `copilot_chat_completion_duration_seconds` | Histogram | model, stream |
+| `copilot_tokens_total` | Counter | model, type (`input`, `cache_read`, `cache_write`, `output`, `reasoning`) |
+| `copilot_ai_units_total` | Counter | model |
 | `copilot_image_attachments_total` | Counter | — |
+
+Token types `input` (uncached prompt), `cache_read`, `cache_write` and `output` are disjoint, so
+their sum is the total; `reasoning` is the part of `output` spent on reasoning.
+`copilot_ai_units_total` is the cost Copilot reports for each request (`copilot_usage`), in AI
+units.
 
 The `model` label uses the model IDs from the Copilot catalog, plus `auto`. Any other name,
 such as a typo or an invalid model, is reported as `other`, so request input cannot create

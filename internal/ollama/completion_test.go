@@ -2,6 +2,7 @@ package ollama
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -10,7 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot/copilottest"
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/metrics"
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/observe"
 )
 
 func silentLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -137,5 +142,40 @@ func TestOllama_Failures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type failingWriter struct{ header http.Header }
+
+func (f *failingWriter) Header() http.Header       { return f.header }
+func (f *failingWriter) WriteHeader(int)           {}
+func (f *failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+func (f *failingWriter) Flush()                    {}
+
+func TestChat_FailedClientWriteIsNotSuccess(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("ollama-write-fail")}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.SSE(w, copilottest.ChatText("Hello", 1, 1)...)
+	})
+	counter := func(status string) float64 {
+		return testutil.ToFloat64(metrics.ChatCompletionsTotal.WithLabelValues("ollama-write-fail", "true", status))
+	}
+	okBefore, errBefore := counter("success"), counter("error")
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"ollama-write-fail","messages":[{"role":"user","content":"hi"}]}`))
+	Chat(srv.Client(t), silentLogger(), HandlerOptions{}).ServeHTTP(&failingWriter{header: http.Header{}}, req)
+	if counter("success") != okBefore || counter("error") != errBefore+1 {
+		t.Fatalf("success %v→%v, error %v→%v", okBefore, counter("success"), errBefore, counter("error"))
+	}
+}
+
+func TestOllama_EarlyFailureKeepsErrorType(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("m")}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.Error(w, http.StatusTooManyRequests, "rate_limited", "slow down")
+	})
+	recorder := observe.NewRecorder(10)
+	h := observe.Middleware(recorder, map[string]string{"/api/chat": "ollama"})(Chat(srv.Client(t), silentLogger(), HandlerOptions{}))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"hi","images":["iVBORw0KGgo="]}]}`)))
+	rec := recorder.Recent(1)[0]
+	if rec.ErrorType != "rate_limited" || rec.Status != http.StatusTooManyRequests || rec.Attachments != 1 {
+		t.Fatalf("record = %+v", rec)
 	}
 }

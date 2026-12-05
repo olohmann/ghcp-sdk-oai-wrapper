@@ -42,7 +42,8 @@ const (
 	maxToolNames     = 32
 )
 
-// Usage holds model token usage and cost reported by the Copilot SDK.
+// Usage holds model token usage and cost reported by Copilot. InputTokens is
+// the whole prompt, including cache reads and writes; Cost is in AI units.
 type Usage struct {
 	InputTokens      int64   `json:"input_tokens"`
 	OutputTokens     int64   `json:"output_tokens"`

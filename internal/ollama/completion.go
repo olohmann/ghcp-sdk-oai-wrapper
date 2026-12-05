@@ -118,9 +118,12 @@ func messageContent(m Message) any {
 	return parts
 }
 
+// errDownstream marks a failure to deliver output to the client.
+var errDownstream = errors.New("failed to deliver the response to the client")
+
 // complete runs a chat completion. onDelta, when non-nil, receives text as it
-// arrives.
-func complete(ctx context.Context, client chatClient, body map[string]any, onDelta func(string)) (completion, error) {
+// arrives; an error from it aborts the completion.
+func complete(ctx context.Context, client chatClient, body map[string]any, onDelta func(string) error) (completion, error) {
 	raw := make(map[string]json.RawMessage, len(body))
 	for k, v := range body {
 		data, err := json.Marshal(v)
@@ -129,6 +132,7 @@ func complete(ctx context.Context, client chatClient, body map[string]any, onDel
 		}
 		raw[k] = data
 	}
+	model, _ := body["model"].(string)
 	stream, err := client.ChatCompletion(ctx, raw)
 	if err != nil {
 		return completion{}, err
@@ -137,6 +141,8 @@ func complete(ctx context.Context, client chatClient, body map[string]any, onDel
 
 	tracker := observe.From(ctx)
 	var result completion
+	// Usage is a running total; meter the last report, also on failure.
+	defer func() { wrapper.RecordUsage(ctx, model, result.usage) }()
 	var content strings.Builder
 	for {
 		chunk, err := stream.Recv()
@@ -146,22 +152,21 @@ func complete(ctx context.Context, client chatClient, body map[string]any, onDel
 		if err != nil {
 			return completion{}, err
 		}
+		// Keep usage before delivering text, so a failed write still meters it.
+		if chunk.Usage != nil {
+			result.usage = chunk.Usage
+		}
 		if text := chunk.Content + chunk.Refusal; text != "" {
 			tracker.FirstToken()
 			content.WriteString(text)
 			if onDelta != nil {
-				onDelta(text)
+				if err := onDelta(text); err != nil {
+					return completion{}, errors.Join(errDownstream, err)
+				}
 			}
 		}
 		if chunk.FinishReason != "" {
 			result.finish = chunk.FinishReason
-		}
-		if u := chunk.Usage; u != nil {
-			result.usage = u
-			tracker.AddUsage(observe.Usage{
-				InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
-				CacheReadTokens: u.CacheReadTokens, ReasoningTokens: u.ReasoningTokens,
-			})
 		}
 	}
 	result.content = content.String()
@@ -182,6 +187,12 @@ func classify(ctx context.Context, err error) (status int, message, errType stri
 		errType = e.Code
 		if errType == "" {
 			errType = e.Type
+		}
+		if errType == "" {
+			errType = "server_error"
+			if status < 500 {
+				errType = "invalid_request_error"
+			}
 		}
 		return status, e.Message, errType
 	}
@@ -266,13 +277,28 @@ func writeFailure(ctx context.Context, w http.ResponseWriter, s *stream, err err
 		logger.Warn("client disconnected during completion", "elapsed", time.Since(start).String())
 		return
 	}
+	// A timeout also fails writes; report it as the timeout.
+	if errors.Is(err, errDownstream) && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		logger.Warn("response not delivered to the client", "error", err, "elapsed", time.Since(start).String())
+		observe.From(ctx).Error("client_write_failed", errDownstream.Error())
+		if s != nil {
+			s.close()
+		}
+		return
+	}
 	status, message, errType := classify(ctx, err)
 	logger.Error("completion failed", "status", status, "error_type", errType, "error", err)
+	observe.From(ctx).Error(errType, message)
 	if s != nil && s.fail(map[string]string{"error": message}) {
-		observe.From(ctx).Error(errType, message)
 		return
 	}
 	WriteError(w, status, message)
+}
+
+// recordAttachments meters the images attached to a request.
+func recordAttachments(ctx context.Context, n int) {
+	metrics.RecordImageAttachments(n)
+	observe.From(ctx).SetAttachments(n)
 }
 
 // decodeRequest reads a JSON request body into v.

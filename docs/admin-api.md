@@ -63,6 +63,10 @@ All responses are JSON. Timestamps use RFC 3339.
 }
 ```
 
+In `usage`, `input_tokens` is the whole prompt, including `cache_read_tokens` and
+`cache_write_tokens`; `reasoning_tokens` are part of `output_tokens`. `cost` is the billed cost
+Copilot reports for the request, in AI units (0 when not reported).
+
 `outcome` has one of these values:
 
 | Value | Meaning |

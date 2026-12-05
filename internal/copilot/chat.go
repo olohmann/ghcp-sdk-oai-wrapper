@@ -13,10 +13,39 @@ import (
 
 // Usage is the token usage Copilot reported for one completion.
 type Usage struct {
-	InputTokens     int64
-	OutputTokens    int64
-	CacheReadTokens int64
+	// InputTokens is the whole prompt, including cache reads and writes.
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	// ReasoningTokens are part of OutputTokens.
 	ReasoningTokens int64
+	// NanoAIU is the billed cost in nano AI units; zero when not reported.
+	NanoAIU float64
+}
+
+// copilotUsage is Copilot's metering extension, sent on the event that
+// carries the usage of every endpoint.
+type copilotUsage struct {
+	TokenDetails []struct {
+		TokenType  string `json:"token_type"`
+		TokenCount int64  `json:"token_count"`
+	} `json:"token_details"`
+	TotalNanoAIU float64 `json:"total_nano_aiu"`
+}
+
+// apply adds cache writes and cost, which only the extension reports on
+// every endpoint.
+func (cu *copilotUsage) apply(u *Usage) {
+	if cu == nil || u == nil {
+		return
+	}
+	u.NanoAIU = cu.TotalNanoAIU
+	for _, d := range cu.TokenDetails {
+		if d.TokenType == "cache_write" {
+			u.CacheWriteTokens = d.TokenCount
+		}
+	}
 }
 
 // ToolCallDelta is a fragment of a tool call. Index identifies the call;
@@ -46,31 +75,36 @@ type Stream struct {
 	pending  []Chunk
 	done     bool
 	finished bool
+	err      error // returned once pending chunks are drained
 }
 
 // Recv returns the next chunk. A failure reported mid-stream is an *Error.
 func (s *Stream) Recv() (Chunk, error) {
 	for len(s.pending) == 0 {
 		if s.done {
+			switch {
+			case s.err != nil:
+				return Chunk{}, s.err
+			case !s.finished:
+				// The stream ended, cleanly or with a terminal marker, but
+				// without a finish reason: the completion is truncated.
+				return Chunk{}, &Error{Status: http.StatusBadGateway, Type: "server_error", Message: "Copilot stream ended before the completion finished"}
+			}
 			return Chunk{}, io.EOF
 		}
 		data, err := s.events.next()
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				s.done = true
-				if s.finished {
-					return Chunk{}, io.EOF
-				}
-				return Chunk{}, &Error{Status: http.StatusBadGateway, Type: "server_error", Message: "Copilot stream ended before the completion finished"}
-			}
-			return Chunk{}, err
-		}
-		chunks, done, err := s.decode(data)
-		if err != nil {
 			s.done = true
-			return Chunk{}, err
+			if !errors.Is(err, io.EOF) {
+				s.err = err
+			}
+			continue
 		}
-		s.done = done
+		// A failing event may still carry usage; it is delivered before the
+		// error so the work done is metered.
+		chunks, done, err := s.decode(data)
+		s.done = done || err != nil
+		s.err = err
 		s.pending = append(s.pending, chunks...)
 	}
 	chunk := s.pending[0]
@@ -225,7 +259,8 @@ type chatChunk struct {
 			ReasoningTokens int64 `json:"reasoning_tokens"`
 		} `json:"completion_tokens_details"`
 	} `json:"usage"`
-	Error *apiError `json:"error"`
+	CopilotUsage *copilotUsage `json:"copilot_usage"`
+	Error        *apiError     `json:"error"`
 }
 
 func decodeChatChunk(data []byte) ([]Chunk, bool, error) {
@@ -267,6 +302,7 @@ func decodeChatChunk(data []byte) ([]Chunk, bool, error) {
 		if u.CompletionTokensDetails != nil {
 			out.Usage.ReasoningTokens = u.CompletionTokensDetails.ReasoningTokens
 		}
+		raw.CopilotUsage.apply(out.Usage)
 	}
 	if out.Content == "" && out.Refusal == "" && len(out.ToolCalls) == 0 && out.FinishReason == "" && out.Usage == nil {
 		return nil, false, nil
@@ -285,6 +321,10 @@ func (s *sseReader) next() ([]byte, error) {
 	has := false
 	for {
 		line, err := s.r.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			// A read failure can cut a line short; never decode it.
+			return nil, err
+		}
 		if line == "" && err != nil {
 			if has {
 				return data, nil

@@ -43,11 +43,40 @@ var (
 		Buckets: []float64{0.5, 1, 2.5, 5, 10, 30, 60, 120, 300},
 	}, []string{"model", "stream"})
 
+	TokensTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "copilot_tokens_total",
+		Help: "Tokens reported by Copilot. Types input, cache_read, cache_write and output are disjoint; reasoning is part of output.",
+	}, []string{"model", "type"})
+
+	AIUnitsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "copilot_ai_units_total",
+		Help: "Billed Copilot cost in AI units, as reported per request.",
+	}, []string{"model"})
+
 	ImageAttachmentsTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "copilot_image_attachments_total",
 		Help: "Total number of image attachments processed.",
 	})
 )
+
+// tokenTypes are the label values of copilot_tokens_total.
+var tokenTypes = []string{"input", "cache_read", "cache_write", "output", "reasoning"}
+
+// RecordUsage records the token usage and cost of one completion. input is
+// the whole prompt; the cache_read and cache_write portions are counted under
+// their own types, so the input series holds only uncached prompt tokens.
+func RecordUsage(model string, input, cacheRead, cacheWrite, output, reasoning int64, aiUnits float64) {
+	m := sanitizeModel(model)
+	uncached := max(input-cacheRead-cacheWrite, 0)
+	for i, n := range []int64{uncached, cacheRead, cacheWrite, output, reasoning} {
+		if n > 0 {
+			TokensTotal.WithLabelValues(m, tokenTypes[i]).Add(float64(n))
+		}
+	}
+	if aiUnits > 0 {
+		AIUnitsTotal.WithLabelValues(m).Add(aiUnits)
+	}
+}
 
 // RecordCompletion records metrics for a chat completion request.
 func RecordCompletion(model string, stream bool, status string, duration time.Duration) {
@@ -95,6 +124,10 @@ func initCompletionCounters(model string) {
 			ChatCompletionsTotal.WithLabelValues(model, stream, status)
 		}
 	}
+	for _, typ := range tokenTypes {
+		TokensTotal.WithLabelValues(model, typ)
+	}
+	AIUnitsTotal.WithLabelValues(model)
 }
 
 // sanitizeModel limits the model label to prevent unbounded cardinality from

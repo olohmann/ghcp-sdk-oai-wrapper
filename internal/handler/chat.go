@@ -84,6 +84,9 @@ func ChatCompletions(client chatClient, logger *slog.Logger, opts Options) http.
 		attachments := countAttachments(req.Messages)
 		metrics.RecordImageAttachments(attachments)
 		tracker.SetAttachments(attachments)
+		if req.Messages[len(req.Messages)-1].Role == "tool" {
+			tracker.MarkToolResume()
+		}
 
 		ctx, cancel := context.WithTimeout(r.Context(), budget)
 		defer cancel()
@@ -152,7 +155,13 @@ func handleNonStreaming(ctx context.Context, w http.ResponseWriter, client chatC
 	defer stream.Close()
 
 	var acc accumulator
+	var names toolNames
 	tracker := observe.From(ctx)
+	defer func() {
+		names.record(tracker)
+		// Usage is a running total; meter the last report, also on failure.
+		copilot.RecordUsage(ctx, req.Model, acc.usage)
+	}()
 	for {
 		chunk, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -163,6 +172,7 @@ func handleNonStreaming(ctx context.Context, w http.ResponseWriter, client chatC
 			return
 		}
 		observeChunk(tracker, chunk)
+		names.add(chunk)
 		acc.add(chunk)
 	}
 
@@ -197,16 +207,26 @@ func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClie
 			Choices: []oai.Choice{{Index: 0, Delta: delta, FinishReason: finish}},
 		}
 	}
+	var writeErr error
 	write := func(v any) {
+		if writeErr != nil {
+			return
+		}
 		if err := sse.WriteEvent(v); err != nil {
-			logger.Debug("SSE write error", "error", err)
+			writeErr = err
 		}
 	}
 	write(chunkOf(&oai.DeltaMessage{Role: "assistant"}, nil))
 
 	tracker := observe.From(ctx)
+	var names toolNames
 	var usage *copilot.Usage
-	for {
+	defer func() {
+		names.record(tracker)
+		// Usage is a running total; meter the last report, also on failure.
+		copilot.RecordUsage(ctx, req.Model, usage)
+	}()
+	for writeErr == nil {
 		chunk, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
 			break
@@ -216,6 +236,7 @@ func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClie
 			return
 		}
 		observeChunk(tracker, chunk)
+		names.add(chunk)
 		if delta := deltaOf(chunk); delta != nil {
 			write(chunkOf(delta, nil))
 		}
@@ -232,10 +253,23 @@ func handleStreaming(ctx context.Context, w http.ResponseWriter, client chatClie
 			Choices: []oai.Choice{}, Usage: usageOf(usage),
 		})
 	}
-	metrics.RecordCompletion(req.Model, true, "success", time.Since(start))
-	if err := sse.WriteDone(); err != nil {
-		logger.Debug("SSE write error", "error", err)
+	if writeErr == nil {
+		writeErr = sse.WriteDone()
 	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		writeFailure(ctx, w, sse, ctx.Err(), req, start, logger)
+		return
+	}
+	if writeErr != nil || ctx.Err() != nil {
+		// Closing the stream (deferred) stops the upstream completion.
+		metrics.RecordCompletion(req.Model, true, "error", time.Since(start))
+		if ctx.Err() == nil {
+			tracker.Error("client_write_failed", "failed to deliver the response to the client")
+		}
+		logger.Warn("response not delivered to the client", "error", writeErr, "cause", ctx.Err(), "elapsed", time.Since(start).String())
+		return
+	}
+	metrics.RecordCompletion(req.Model, true, "success", time.Since(start))
 }
 
 // deltaOf converts a chunk's content and tool-call fragments; nil when it
@@ -261,22 +295,38 @@ func deltaOf(c copilot.Chunk) *oai.DeltaMessage {
 	return d
 }
 
-// observeChunk records first-token timing, tool names and usage. It never
-// records content or arguments.
+// observeChunk records first-token timing. It never records content or
+// arguments.
 func observeChunk(t *observe.Tracker, c copilot.Chunk) {
 	if c.Content != "" || c.Refusal != "" || len(c.ToolCalls) > 0 {
 		t.FirstToken()
 	}
+}
+
+// toolNames assembles tool-call names from their fragments, by call index.
+type toolNames []string
+
+// maxToolCalls bounds the tool-call index accepted from upstream.
+const maxToolCalls = 256
+
+func (n *toolNames) add(c copilot.Chunk) {
 	for _, tc := range c.ToolCalls {
-		if tc.Name != "" {
-			t.ToolCall(tc.Name)
+		if tc.Index < 0 || tc.Index >= maxToolCalls {
+			continue
 		}
+		for len(*n) <= tc.Index {
+			*n = append(*n, "")
+		}
+		(*n)[tc.Index] += tc.Name
 	}
-	if u := c.Usage; u != nil {
-		t.AddUsage(observe.Usage{
-			InputTokens: u.InputTokens, OutputTokens: u.OutputTokens,
-			CacheReadTokens: u.CacheReadTokens, ReasoningTokens: u.ReasoningTokens,
-		})
+}
+
+// record adds each complete tool name to the activity record once.
+func (n toolNames) record(t *observe.Tracker) {
+	for _, name := range n {
+		if name != "" {
+			t.ToolCall(name)
+		}
 	}
 }
 
@@ -293,7 +343,7 @@ func (a *accumulator) add(c copilot.Chunk) {
 	a.content = append(a.content, c.Content...)
 	a.refusal = append(a.refusal, c.Refusal...)
 	for _, tc := range c.ToolCalls {
-		if tc.Index < 0 || tc.Index > 255 {
+		if tc.Index < 0 || tc.Index >= maxToolCalls {
 			continue
 		}
 		for len(a.calls) <= tc.Index {
@@ -303,9 +353,8 @@ func (a *accumulator) add(c copilot.Chunk) {
 		if tc.ID != "" {
 			call.ID = tc.ID
 		}
-		if tc.Name != "" {
-			call.Function.Name = tc.Name
-		}
+		// Fragments concatenate, as in the OpenAI SDKs' stream accumulators.
+		call.Function.Name += tc.Name
 		call.Function.Arguments += tc.Arguments
 	}
 	if c.FinishReason != "" {

@@ -44,7 +44,8 @@ func TestChatCompletion_ChatRouteForwardsNatively(t *testing.T) {
 		copilottest.SSE(w,
 			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":""}}]}}]}`,
 			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":1}"}}]}}]}`,
-			`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":4}}}`,
+			`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":4}},`+
+				`"copilot_usage":{"token_details":[{"token_type":"input","token_count":4},{"token_type":"cache_read","token_count":4},{"token_type":"cache_write","token_count":2}],"total_nano_aiu":1500}}`,
 			"[DONE]")
 	})
 	stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t,
@@ -65,7 +66,7 @@ func TestChatCompletion_ChatRouteForwardsNatively(t *testing.T) {
 	want := []copilot.Chunk{
 		{ToolCalls: []copilot.ToolCallDelta{{Index: 0, ID: "call_1", Name: "lookup"}}},
 		{ToolCalls: []copilot.ToolCallDelta{{Index: 0, Arguments: `{"q":1}`}}},
-		{FinishReason: "tool_calls", Usage: &copilot.Usage{InputTokens: 10, OutputTokens: 3, CacheReadTokens: 4}},
+		{FinishReason: "tool_calls", Usage: &copilot.Usage{InputTokens: 10, OutputTokens: 3, CacheReadTokens: 4, CacheWriteTokens: 2, NanoAIU: 1500}},
 	}
 	if !reflect.DeepEqual(chunks, want) {
 		t.Fatalf("chunks = %+v", chunks)
@@ -80,7 +81,7 @@ func TestChatCompletion_ResponsesRoute(t *testing.T) {
 			`{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call_9","name":"lookup","arguments":""}}`,
 			`{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"opaque-1","delta":"{\"q\":"}`,
 			`{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"opaque-2","delta":"2}"}`,
-			`{"type":"response.completed","response":{"usage":{"input_tokens":20,"output_tokens":7,"input_tokens_details":{"cached_tokens":5},"output_tokens_details":{"reasoning_tokens":2}}}}`)
+			`{"type":"response.completed","copilot_usage":{"total_nano_aiu":900},"response":{"usage":{"input_tokens":20,"output_tokens":7,"input_tokens_details":{"cached_tokens":5,"cache_write_tokens":1},"output_tokens_details":{"reasoning_tokens":2}}}}`)
 	})
 	stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t, `{
 		"model":"resp-model","reasoning_effort":"low","max_tokens":99,
@@ -116,7 +117,7 @@ func TestChatCompletion_ResponsesRoute(t *testing.T) {
 		{ToolCalls: []copilot.ToolCallDelta{{Index: 0, ID: "call_9", Name: "lookup"}}},
 		{ToolCalls: []copilot.ToolCallDelta{{Index: 0, Arguments: `{"q":`}}},
 		{ToolCalls: []copilot.ToolCallDelta{{Index: 0, Arguments: `2}`}}},
-		{FinishReason: "tool_calls", Usage: &copilot.Usage{InputTokens: 20, OutputTokens: 7, CacheReadTokens: 5, ReasoningTokens: 2}},
+		{FinishReason: "tool_calls", Usage: &copilot.Usage{InputTokens: 20, OutputTokens: 7, CacheReadTokens: 5, CacheWriteTokens: 1, ReasoningTokens: 2, NanoAIU: 900}},
 	}
 	if !reflect.DeepEqual(chunks, want) {
 		t.Fatalf("chunks = %+v", chunks)
@@ -127,12 +128,12 @@ func TestChatCompletion_FilesUseMessagesAPI(t *testing.T) {
 	model := copilottest.Model{ID: "claude-like", Endpoints: []string{"/chat/completions", "/v1/messages"}}
 	srv := copilottest.NewServer(t, []copilottest.Model{model}, func(w http.ResponseWriter, r *http.Request) {
 		copilottest.SSE(w,
-			`{"type":"message_start","message":{"usage":{"input_tokens":30,"cache_read_input_tokens":10,"output_tokens":1}}}`,
+			`{"type":"message_start","message":{"usage":{"input_tokens":30,"cache_read_input_tokens":10,"cache_creation_input_tokens":5,"output_tokens":1}}}`,
 			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
 			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Code: 42"}}`,
 			`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}}}`,
 			`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
-			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}`,
+			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9,"output_tokens_details":{"thinking_tokens":3}},"copilot_usage":{"total_nano_aiu":700}}`,
 			`{"type":"message_stop"}`)
 	})
 	stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t, `{
@@ -142,7 +143,7 @@ func TestChatCompletion_FilesUseMessagesAPI(t *testing.T) {
 			{"role":"user","content":[{"type":"text","text":"read"},
 				{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERg==","filename":"a.pdf"}},
 				{"type":"file","file":{"file_data":"data:text/plain;base64,aGVsbG8=","filename":"b.txt"}}]}],
-		"tools":[{"type":"function","function":{"name":"lookup"}}],"parallel_tool_calls":false}`))
+		"tools":[{"type":"function","function":{"name":"lookup","strict":true}}],"parallel_tool_calls":false}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,16 +155,23 @@ func TestChatCompletion_FilesUseMessagesAPI(t *testing.T) {
 		`"system":"Be brief."`, `"output_config":{"effort":"high"}`, `"stop_sequences":["END"]`, `"max_tokens":16000`,
 		`{"source":{"data":"JVBERg==","media_type":"application/pdf","type":"base64"},"title":"a.pdf","type":"document"}`,
 		`{"text":"\u003cfile name=\"b.txt\"\u003e\nhello\n\u003c/file\u003e","type":"text"}`,
-		`"tools":[{"input_schema":{"type":"object"},"name":"lookup"}]`,
+		`"tools":[{"input_schema":{"type":"object"},"name":"lookup","strict":true}]`,
 		`"tool_choice":{"disable_parallel_tool_use":true,"type":"auto"}`,
 	} {
 		if req.Path != "/v1/messages" || !strings.Contains(string(got), want) {
 			t.Fatalf("%s request lacks %s:\n%s", req.Path, want, got)
 		}
 	}
+	var content, callID string
+	for _, c := range chunks {
+		content += c.Content
+		for _, tc := range c.ToolCalls {
+			callID += tc.ID
+		}
+	}
 	last := chunks[len(chunks)-1]
-	if chunks[0].Content != "Code: 42" || chunks[1].ToolCalls[0].ID != "toolu_1" || last.FinishReason != "tool_calls" ||
-		*last.Usage != (copilot.Usage{InputTokens: 40, OutputTokens: 9, CacheReadTokens: 10}) {
+	if content != "Code: 42" || callID != "toolu_1" || last.FinishReason != "tool_calls" ||
+		*last.Usage != (copilot.Usage{InputTokens: 45, OutputTokens: 9, CacheReadTokens: 10, CacheWriteTokens: 5, ReasoningTokens: 3, NanoAIU: 700}) {
 		t.Fatalf("chunks = %+v", chunks)
 	}
 }
@@ -216,9 +224,10 @@ func TestChatCompletion_Errors(t *testing.T) {
 
 func TestStream_FailuresAreErrors(t *testing.T) {
 	for name, payloads := range map[string][]string{
-		"truncated":      {`{"choices":[{"index":0,"delta":{"content":"par"}}]}`},
-		"error event":    {`{"choices":[{"index":0,"delta":{"content":"par"}}]}`, `{"error":{"message":"boom","code":"upstream"}}`},
-		"invalid stream": {`not json`},
+		"truncated":                  {`{"choices":[{"index":0,"delta":{"content":"par"}}]}`},
+		"done marker without finish": {`{"choices":[{"index":0,"delta":{"content":"par"}}]}`, "[DONE]"},
+		"error event":                {`{"choices":[{"index":0,"delta":{"content":"par"}}]}`, `{"error":{"message":"boom","code":"upstream"}}`},
+		"invalid stream":             {`not json`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ChatModel("m")}, func(w http.ResponseWriter, r *http.Request) {
@@ -278,5 +287,160 @@ func TestChatCompletion_InitiatorHeader(t *testing.T) {
 		if got := srv.LastRequest(t).Header.Get("X-Initiator"); got != want {
 			t.Errorf("last message %s: X-Initiator = %q, want %q", last, got, want)
 		}
+	}
+}
+
+func TestChatCompletion_MessagesPartialUsageKeepsCacheCounts(t *testing.T) {
+	model := copilottest.Model{ID: "claude-like", Endpoints: []string{"/v1/messages"}}
+	srv := copilottest.NewServer(t, []copilottest.Model{model}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.SSE(w,
+			`{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":1000,"output_tokens":1}}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`,
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":10,"output_tokens":50}}`,
+			`{"type":"message_stop"}`)
+	})
+	stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t,
+		`{"model":"claude-like","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERg=="}}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := collect(t, stream)
+	if u := chunks[len(chunks)-1].Usage; u == nil || *u != (copilot.Usage{InputTokens: 1010, CacheReadTokens: 1000, OutputTokens: 50}) {
+		t.Fatalf("usage = %+v", u)
+	}
+}
+
+func TestStream_FailureKeepsReportedUsage(t *testing.T) {
+	models := []copilottest.Model{
+		{ID: "claude-like", Endpoints: []string{"/v1/messages"}},
+		copilottest.ResponsesModel("resp-model"),
+	}
+	tests := map[string][]string{
+		"claude-like": {
+			`{"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1}}}`,
+			`{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}`,
+		},
+		"resp-model": {
+			`{"type":"response.failed","copilot_usage":{"total_nano_aiu":50},"response":{"usage":{"input_tokens":30,"output_tokens":4},"error":{"message":"boom","code":"server_error"}}}`,
+		},
+	}
+	for model, payloads := range tests {
+		t.Run(model, func(t *testing.T) {
+			srv := copilottest.NewServer(t, models, func(w http.ResponseWriter, r *http.Request) { copilottest.SSE(w, payloads...) })
+			stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t,
+				`{"model":"`+model+`","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERg=="}}]}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			var usage *copilot.Usage
+			for {
+				chunk, err := stream.Recv()
+				if errors.Is(err, io.EOF) {
+					t.Fatal("failure not reported")
+				}
+				if err != nil {
+					break
+				}
+				if chunk.Usage != nil {
+					usage = chunk.Usage
+				}
+			}
+			if usage == nil || usage.InputTokens == 0 {
+				t.Fatalf("usage not delivered before the failure: %+v", usage)
+			}
+		})
+	}
+}
+
+func TestChatCompletion_MessagesParameterlessToolCall(t *testing.T) {
+	model := copilottest.Model{ID: "claude-like", Endpoints: []string{"/v1/messages"}}
+	srv := copilottest.NewServer(t, []copilottest.Model{model}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.SSE(w,
+			`{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"now","input":{}}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}`,
+			`{"type":"message_stop"}`)
+	})
+	stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t,
+		`{"model":"claude-like","messages":[{"role":"user","content":[{"type":"text","text":""},{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERg=="}}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := ""
+	for _, c := range collect(t, stream) {
+		for _, tc := range c.ToolCalls {
+			args += tc.Arguments
+		}
+	}
+	if args != "{}" {
+		t.Fatalf("arguments = %q, want {}", args)
+	}
+	if got, _ := json.Marshal(srv.LastRequest(t).Body["messages"]); strings.Contains(string(got), `"text":""`) {
+		t.Fatalf("empty text block forwarded: %s", got)
+	}
+}
+
+func TestChatCompletion_ResponsesRejectsFileID(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ResponsesModel("resp-model")}, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("request reached Copilot")
+	})
+	_, err := srv.Client(t).ChatCompletion(context.Background(), body(t,
+		`{"model":"resp-model","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file-abc"}}]}]}`))
+	if e, ok := copilot.AsError(err); !ok || e.Status != http.StatusBadRequest || !strings.Contains(e.Message, "file_id is not supported") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestChatCompletion_ResponsesNestedErrorEvent(t *testing.T) {
+	srv := copilottest.NewServer(t, []copilottest.Model{copilottest.ResponsesModel("resp-model")}, func(w http.ResponseWriter, r *http.Request) {
+		copilottest.SSE(w, `{"type":"error","error":{"message":"rate limit exceeded","type":"rate_limit_error","code":"rate_limited"}}`)
+	})
+	stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t, `{"model":"resp-model","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	_, err = stream.Recv()
+	if e, ok := copilot.AsError(err); !ok || e.Code != "rate_limited" || e.Message != "rate limit exceeded" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestChatCompletion_MessagesInterruptedKeepsUsageAndCost(t *testing.T) {
+	model := copilottest.Model{ID: "claude-like", Endpoints: []string{"/v1/messages"}}
+	for name, tail := range map[string][]string{
+		"truncated":         nil,
+		"error after delta": {`{"type":"message_delta","delta":{},"usage":{"output_tokens":7},"copilot_usage":{"total_nano_aiu":500}}`, `{"type":"error","error":{"message":"overloaded"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := copilottest.NewServer(t, []copilottest.Model{model}, func(w http.ResponseWriter, r *http.Request) {
+				copilottest.SSE(w, append([]string{`{"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1}}}`}, tail...)...)
+			})
+			stream, err := srv.Client(t).ChatCompletion(context.Background(), body(t,
+				`{"model":"claude-like","messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERg=="}}]}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+			var last *copilot.Usage
+			for {
+				chunk, err := stream.Recv()
+				if err != nil {
+					break
+				}
+				if chunk.Usage != nil {
+					last = chunk.Usage
+				}
+			}
+			if last == nil || last.InputTokens != 100 {
+				t.Fatalf("usage lost: %+v", last)
+			}
+			if tail != nil && (last.OutputTokens != 7 || last.NanoAIU != 500) {
+				t.Fatalf("later usage or cost overwritten: %+v", last)
+			}
+		})
 	}
 }

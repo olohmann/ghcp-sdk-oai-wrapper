@@ -245,7 +245,9 @@ func toResponsesItems(m chatMessage) ([]any, error) {
 		for _, p := range parts {
 			switch p.Type {
 			case "text":
-				content = append(content, map[string]string{"type": "input_text", "text": p.Text})
+				if p.Text != "" {
+					content = append(content, map[string]string{"type": "input_text", "text": p.Text})
+				}
 			case "image_url":
 				if p.ImageURL == nil {
 					return nil, invalidRequest("image_url part requires image_url")
@@ -256,19 +258,13 @@ func toResponsesItems(m chatMessage) ([]any, error) {
 				}
 				content = append(content, map[string]string{"type": "input_image", "image_url": p.ImageURL.URL, "detail": detail})
 			case "file":
-				if p.File == nil {
-					return nil, invalidRequest("file part requires file")
+				if err := checkFilePart(p); err != nil {
+					return nil, err
 				}
-				file := map[string]string{"type": "input_file"}
-				if p.File.FileID != "" {
-					file["file_id"] = p.File.FileID
-				} else {
-					file["file_data"] = p.File.FileData
-				}
-				if p.File.Filename != "" {
-					file["filename"] = p.File.Filename
-				} else if mime, _, ok := parseDataURI(p.File.FileData); ok {
+				file := map[string]string{"type": "input_file", "file_data": p.File.FileData, "filename": p.File.Filename}
+				if p.File.Filename == "" {
 					// Inline files require a filename.
+					mime, _, _ := parseDataURI(p.File.FileData)
 					_, ext, _ := strings.Cut(mime, "/")
 					file["filename"] = "attachment." + ext
 				}
@@ -276,6 +272,9 @@ func toResponsesItems(m chatMessage) ([]any, error) {
 			default:
 				return nil, invalidRequest("content part type %q is not supported", p.Type)
 			}
+		}
+		if len(content) == 0 {
+			return nil, nil // the Responses API rejects empty messages
 		}
 		return []any{map[string]any{"type": "message", "role": m.Role, "content": content}}, nil
 	case "assistant":
@@ -324,7 +323,8 @@ type responsesEvent struct {
 			InputTokens        int64 `json:"input_tokens"`
 			OutputTokens       int64 `json:"output_tokens"`
 			InputTokensDetails *struct {
-				CachedTokens int64 `json:"cached_tokens"`
+				CachedTokens     int64 `json:"cached_tokens"`
+				CacheWriteTokens int64 `json:"cache_write_tokens"`
 			} `json:"input_tokens_details"`
 			OutputTokensDetails *struct {
 				ReasoningTokens int64 `json:"reasoning_tokens"`
@@ -335,9 +335,29 @@ type responsesEvent struct {
 		} `json:"incomplete_details"`
 		Error *apiError `json:"error"`
 	} `json:"response"`
-	// Set on "error" events.
-	Message string `json:"message"`
-	Code    any    `json:"code"`
+	CopilotUsage *copilotUsage `json:"copilot_usage"`
+	// Set on "error" events, nested or at the top level.
+	Error   *apiError `json:"error"`
+	Message string    `json:"message"`
+	Code    any       `json:"code"`
+}
+
+// usage returns the usage of a terminal event; nil when it reports none.
+func (ev *responsesEvent) usage() *Usage {
+	r := ev.Response
+	if r == nil || r.Usage == nil {
+		return nil
+	}
+	u := &Usage{InputTokens: r.Usage.InputTokens, OutputTokens: r.Usage.OutputTokens}
+	if d := r.Usage.InputTokensDetails; d != nil {
+		u.CacheReadTokens = d.CachedTokens
+		u.CacheWriteTokens = d.CacheWriteTokens
+	}
+	if d := r.Usage.OutputTokensDetails; d != nil {
+		u.ReasoningTokens = d.ReasoningTokens
+	}
+	ev.CopilotUsage.apply(u)
+	return u
 }
 
 func (d *responsesDecoder) decode(data []byte) ([]Chunk, bool, error) {
@@ -384,23 +404,21 @@ func (d *responsesDecoder) decode(data []byte) ([]Chunk, bool, error) {
 				finish = "content_filter"
 			}
 		}
-		chunk := Chunk{FinishReason: finish}
-		if r := ev.Response; r != nil && r.Usage != nil {
-			chunk.Usage = &Usage{InputTokens: r.Usage.InputTokens, OutputTokens: r.Usage.OutputTokens}
-			if r.Usage.InputTokensDetails != nil {
-				chunk.Usage.CacheReadTokens = r.Usage.InputTokensDetails.CachedTokens
-			}
-			if r.Usage.OutputTokensDetails != nil {
-				chunk.Usage.ReasoningTokens = r.Usage.OutputTokensDetails.ReasoningTokens
-			}
-		}
+		chunk := Chunk{FinishReason: finish, Usage: ev.usage()}
 		return []Chunk{chunk}, true, nil
 	case "response.failed":
-		if r := ev.Response; r != nil && r.Error != nil {
-			return nil, true, r.Error.toError(http.StatusInternalServerError)
+		var chunks []Chunk
+		if u := ev.usage(); u != nil {
+			chunks = []Chunk{{Usage: u}}
 		}
-		return nil, true, &Error{Status: http.StatusInternalServerError, Type: "server_error", Message: "Copilot response failed"}
+		if r := ev.Response; r != nil && r.Error != nil {
+			return chunks, true, r.Error.toError(http.StatusInternalServerError)
+		}
+		return chunks, true, &Error{Status: http.StatusInternalServerError, Type: "server_error", Message: "Copilot response failed"}
 	case "error":
+		if ev.Error != nil {
+			return nil, true, ev.Error.toError(http.StatusInternalServerError)
+		}
 		return nil, true, (&apiError{Message: ev.Message, Code: ev.Code}).toError(http.StatusInternalServerError)
 	}
 	return nil, false, nil

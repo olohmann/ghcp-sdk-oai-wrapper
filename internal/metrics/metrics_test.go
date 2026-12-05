@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func resetKnownModels(t *testing.T) {
@@ -108,5 +109,27 @@ func TestSetKnownModels_ZeroInitialisesCounters(t *testing.T) {
 	RecordCompletion("zero-init-model-a", true, "success", 0)
 	if got := completionCounterValues(t)["zero-init-model-a|true|success"]; got != 1 {
 		t.Errorf("first request counted as %v, want 1", got)
+	}
+}
+
+func TestRecordUsage_DisjointTokenTypes(t *testing.T) {
+	SetKnownModels([]string{"usage-model"})
+	before := func(typ string) float64 { return testutil.ToFloat64(TokensTotal.WithLabelValues("usage-model", typ)) }
+	start := map[string]float64{}
+	for _, typ := range tokenTypes {
+		start[typ] = before(typ)
+	}
+	startAIU := testutil.ToFloat64(AIUnitsTotal.WithLabelValues("usage-model"))
+
+	RecordUsage("usage-model", 100, 60, 30, 8, 3, 0.25)
+
+	want := map[string]float64{"input": 10, "cache_read": 60, "cache_write": 30, "output": 8, "reasoning": 3}
+	for typ, n := range want {
+		if got := before(typ) - start[typ]; got != n {
+			t.Errorf("%s tokens = %v, want %v", typ, got, n)
+		}
+	}
+	if got := testutil.ToFloat64(AIUnitsTotal.WithLabelValues("usage-model")) - startAIU; got != 0.25 {
+		t.Errorf("AI units = %v, want 0.25", got)
 	}
 }

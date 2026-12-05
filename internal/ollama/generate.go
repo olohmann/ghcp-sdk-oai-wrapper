@@ -2,6 +2,7 @@ package ollama
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -47,6 +48,7 @@ func Generate(client chatClient, logger *slog.Logger, opts HandlerOptions) http.
 			messages = append(messages, Message{Role: "system", Content: req.System})
 		}
 		messages = append(messages, Message{Role: "user", Content: req.Prompt, Images: req.Images})
+		recordAttachments(r.Context(), len(req.Images))
 		body := requestBody(req.Model, messages, req.Options, req.Format)
 		start := time.Now()
 
@@ -73,21 +75,18 @@ func Generate(client chatClient, logger *slog.Logger, opts HandlerOptions) http.
 
 		s := newStream(w)
 		defer s.close()
-		res, err := complete(ctx, client, body, func(delta string) {
-			if err := s.write(GenerateStreamChunk{
+		res, err := complete(ctx, client, body, func(delta string) error {
+			return s.write(GenerateStreamChunk{
 				Model:     req.Model,
 				CreatedAt: NowRFC3339Milli(),
 				Response:  delta,
-			}); err != nil {
-				reqLogger.Debug("NDJSON write error (delta)", "error", err)
-			}
+			})
 		})
 		if err != nil {
 			writeFailure(ctx, w, s, err, req.Model, true, start, reqLogger)
 			return
 		}
 		duration := time.Since(start)
-		metrics.RecordCompletion(req.Model, true, "success", duration)
 		last := GenerateStreamChunk{
 			Model:         req.Model,
 			CreatedAt:     NowRFC3339Milli(),
@@ -97,7 +96,13 @@ func Generate(client chatClient, logger *slog.Logger, opts HandlerOptions) http.
 		}
 		last.PromptEvalCount, last.EvalCount = res.evalCounts()
 		if err := s.finish(last); err != nil {
-			reqLogger.Debug("NDJSON write error (done)", "error", err)
+			writeFailure(ctx, w, s, errors.Join(errDownstream, err), req.Model, true, start, reqLogger)
+			return
 		}
+		if err := ctx.Err(); err != nil {
+			writeFailure(ctx, w, s, err, req.Model, true, start, reqLogger)
+			return
+		}
+		metrics.RecordCompletion(req.Model, true, "success", time.Since(start))
 	}
 }

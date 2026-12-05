@@ -69,9 +69,12 @@ type Client struct {
 	mu     sync.Mutex
 	apiURL string
 
-	catalogMu sync.Mutex
-	catalog   []Model
-	catalogAt time.Time
+	catalogMu    sync.Mutex
+	catalog      []Model
+	catalogAt    time.Time
+	catalogErr   error
+	catalogTried time.Time     // start of the last fetch
+	catalogFetch chan struct{} // non-nil while a fetch runs
 
 	health healthCache
 }
@@ -194,31 +197,35 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, accep
 	}
 }
 
-// getGitHub sends an authenticated GET to the GitHub REST API.
+// getGitHub sends an authenticated GET to the GitHub REST API, retrying a 401
+// once like do.
 func (c *Client) getGitHub(ctx context.Context, path string, v any) error {
-	token, err := c.tokens.token(ctx)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.githubAPI+path, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", c.userAgent)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusUnauthorized {
-			c.tokens.invalidate(token)
+	for attempt := 0; ; attempt++ {
+		token, err := c.tokens.token(ctx)
+		if err != nil {
+			return err
 		}
-		return errorFromResponse(resp)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.githubAPI+path, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", c.userAgent)
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 && c.tokens.invalidate(token) {
+			resp.Body.Close()
+			continue
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return errorFromResponse(resp)
+		}
+		return json.NewDecoder(resp.Body).Decode(v)
 	}
-	return json.NewDecoder(resp.Body).Decode(v)
 }
 
 // Model is a chat model from the Copilot catalog.
@@ -269,23 +276,82 @@ func (c *Client) ListModels(ctx context.Context) ([]Model, error) {
 	return c.models(ctx, false)
 }
 
+// models returns the catalog. A stale catalog is served while one background
+// refresh runs; only a missing catalog, or a refresh forced for an unknown
+// model, waits for the fetch. Fetches are bounded by metadataTimeout and never
+// hold catalogMu during the HTTP call.
 func (c *Client) models(ctx context.Context, refresh bool) ([]Model, error) {
 	c.catalogMu.Lock()
-	defer c.catalogMu.Unlock()
-	age := time.Since(c.catalogAt)
-	if c.catalog != nil && age < catalogTTL && !(refresh && age > catalogRetry) {
-		return c.catalog, nil
+	cached := c.catalog
+	fresh := time.Since(c.catalogAt) < catalogTTL
+	// Refreshes, forced or after a failure, are attempted at most once per
+	// catalogRetry.
+	canRetry := time.Since(c.catalogTried) > catalogRetry
+	// A forced refresh joins a fetch already running, e.g. one just started
+	// by the unforced lookup for the same model.
+	joinFetch := refresh && c.catalogFetch != nil
+	if cached != nil && (fresh && !refresh || !canRetry && !joinFetch) {
+		c.catalogMu.Unlock()
+		return cached, nil
 	}
-	cat, err := c.fetchCatalog(ctx)
-	if err != nil {
-		if c.catalog == nil {
-			return nil, err
+	if cached == nil && !canRetry && c.catalogFetch == nil {
+		err := c.catalogErr
+		c.catalogMu.Unlock()
+		return nil, err
+	}
+	done := c.refreshCatalogLocked()
+	c.catalogMu.Unlock()
+	if cached != nil && !refresh {
+		return cached, nil
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		if cached != nil {
+			return cached, nil
 		}
-		// Keep serving the last catalog; retry after catalogRetry.
-		c.logger.Warn("model catalog refresh failed; using the cached catalog", "error", err)
-		c.catalogAt = time.Now().Add(catalogRetry - catalogTTL)
-		return c.catalog, nil
+		return nil, ctx.Err()
 	}
+	c.catalogMu.Lock()
+	defer c.catalogMu.Unlock()
+	if c.catalog == nil {
+		return nil, c.catalogErr
+	}
+	return c.catalog, nil
+}
+
+// refreshCatalogLocked starts a catalog fetch unless one is running and
+// returns a channel closed when it finishes. Caller holds catalogMu.
+func (c *Client) refreshCatalogLocked() <-chan struct{} {
+	if c.catalogFetch != nil {
+		return c.catalogFetch
+	}
+	done := make(chan struct{})
+	c.catalogFetch = done
+	c.catalogTried = time.Now()
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.Background(), metadataTimeout)
+		defer cancel()
+		cat, err := c.fetchCatalog(ctx)
+		c.catalogMu.Lock()
+		defer c.catalogMu.Unlock()
+		c.catalogFetch = nil
+		c.catalogErr = err
+		if err != nil {
+			if c.catalog != nil {
+				// Keep serving the last catalog; retry after catalogRetry.
+				c.logger.Warn("model catalog refresh failed; using the cached catalog", "error", err)
+			}
+			return
+		}
+		c.setCatalogLocked(cat)
+	}()
+	return done
+}
+
+// setCatalogLocked stores a fetched catalog. Caller holds catalogMu.
+func (c *Client) setCatalogLocked(cat *catalogResponse) {
 	models := make([]Model, 0, len(cat.Data))
 	for _, m := range cat.Data {
 		if m.Capabilities.Type != "chat" || !m.ModelPickerEnabled {
@@ -313,7 +379,6 @@ func (c *Client) models(ctx context.Context, refresh bool) ([]Model, error) {
 	}
 	metrics.SetKnownModels(ids)
 	c.setModelCount(len(ids))
-	return models, nil
 }
 
 func (c *Client) fetchCatalog(ctx context.Context) (*catalogResponse, error) {

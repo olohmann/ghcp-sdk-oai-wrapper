@@ -50,6 +50,18 @@ func parseDataURI(uri string) (mime, data string, ok bool) {
 	return mime, payload, true
 }
 
+// checkFilePart validates a file content part: Copilot has no Files API, so
+// the file must be inline.
+func checkFilePart(p contentPart) error {
+	if p.File == nil || p.File.FileID != "" || p.File.FileData == "" {
+		return invalidRequest("file parts require file.file_data as a data: URI; file_id is not supported")
+	}
+	if _, _, ok := parseDataURI(p.File.FileData); !ok {
+		return invalidRequest("file.file_data must be a data:<mime>;base64,... URI")
+	}
+	return nil
+}
+
 // toMessagesRequest translates a Chat Completions request into a streaming
 // Anthropic Messages request. maxOutput is used when the request sets no
 // output limit, which the Messages API requires.
@@ -169,6 +181,9 @@ func toMessagesRequest(body map[string]json.RawMessage, maxOutput int) (map[stri
 			if t.Function.Description != "" {
 				tool["description"] = t.Function.Description
 			}
+			if t.Function.Strict != nil {
+				tool["strict"] = *t.Function.Strict
+			}
 			tools = append(tools, tool)
 		}
 		out["tools"] = tools
@@ -236,7 +251,9 @@ func toMessagesBlocks(parts []contentPart) ([]any, error) {
 	for _, p := range parts {
 		switch p.Type {
 		case "text":
-			blocks = append(blocks, map[string]string{"type": "text", "text": p.Text})
+			if p.Text != "" { // the Messages API rejects empty text blocks
+				blocks = append(blocks, map[string]string{"type": "text", "text": p.Text})
+			}
 		case "image_url":
 			if p.ImageURL == nil {
 				return nil, invalidRequest("image_url part requires image_url")
@@ -247,13 +264,10 @@ func toMessagesBlocks(parts []contentPart) ([]any, error) {
 				blocks = append(blocks, map[string]any{"type": "image", "source": map[string]string{"type": "url", "url": p.ImageURL.URL}})
 			}
 		case "file":
-			if p.File == nil || p.File.FileData == "" {
-				return nil, invalidRequest("file parts require file.file_data as a data: URI; file_id is not supported")
+			if err := checkFilePart(p); err != nil {
+				return nil, err
 			}
-			mime, data, ok := parseDataURI(p.File.FileData)
-			if !ok {
-				return nil, invalidRequest("file.file_data must be a data:<mime>;base64,... URI")
-			}
+			mime, data, _ := parseDataURI(p.File.FileData)
 			switch {
 			case mime == "application/pdf":
 				doc := map[string]any{"type": "document", "source": map[string]string{"type": "base64", "media_type": mime, "data": data}}
@@ -285,17 +299,25 @@ func toMessagesBlocks(parts []contentPart) ([]any, error) {
 
 // messagesDecoder maps Anthropic Messages stream events to chat chunks.
 type messagesDecoder struct {
-	tools map[int]int // content block index -> tool call index
-	usage Usage
+	tools    map[int]int  // content block index -> tool call index
+	argsSeen map[int]bool // content block index -> arguments streamed
+	input    int64        // uncached input tokens
+	usage    Usage
+	hasUsage bool
 }
 
-func newMessagesDecoder() *messagesDecoder { return &messagesDecoder{tools: map[int]int{}} }
+func newMessagesDecoder() *messagesDecoder {
+	return &messagesDecoder{tools: map[int]int{}, argsSeen: map[int]bool{}}
+}
 
 type messagesUsage struct {
 	InputTokens              *int64 `json:"input_tokens"`
 	OutputTokens             *int64 `json:"output_tokens"`
 	CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
 	CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+	OutputTokensDetails      *struct {
+		ThinkingTokens int64 `json:"thinking_tokens"`
+	} `json:"output_tokens_details"`
 }
 
 type messagesEvent struct {
@@ -315,29 +337,37 @@ type messagesEvent struct {
 		PartialJSON string `json:"partial_json"`
 		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
-	Usage *messagesUsage `json:"usage"`
-	Error *apiError      `json:"error"`
+	Usage        *messagesUsage `json:"usage"`
+	CopilotUsage *copilotUsage  `json:"copilot_usage"`
+	Error        *apiError      `json:"error"`
 }
 
 func (d *messagesDecoder) addUsage(u *messagesUsage) {
 	if u == nil {
 		return
 	}
-	// Anthropic reports cumulative counts; input excludes cached tokens.
+	d.hasUsage = true
+	// Anthropic reports cumulative counts and may omit unchanged fields, so
+	// each field keeps its last reported value. input excludes cached tokens.
 	set := func(dst *int64, src *int64) {
 		if src != nil {
 			*dst = *src
 		}
 	}
-	var input, read, created int64
-	set(&input, u.InputTokens)
-	set(&read, u.CacheReadInputTokens)
-	set(&created, u.CacheCreationInputTokens)
-	if u.InputTokens != nil || u.CacheReadInputTokens != nil || u.CacheCreationInputTokens != nil {
-		d.usage.InputTokens = input + read + created
-		d.usage.CacheReadTokens = read
-	}
+	set(&d.input, u.InputTokens)
+	set(&d.usage.CacheReadTokens, u.CacheReadInputTokens)
+	set(&d.usage.CacheWriteTokens, u.CacheCreationInputTokens)
+	d.usage.InputTokens = d.input + d.usage.CacheReadTokens + d.usage.CacheWriteTokens
 	set(&d.usage.OutputTokens, u.OutputTokens)
+	if u.OutputTokensDetails != nil {
+		d.usage.ReasoningTokens = u.OutputTokensDetails.ThinkingTokens
+	}
+}
+
+// snapshot returns a chunk carrying a copy of the usage so far.
+func (d *messagesDecoder) snapshot() Chunk {
+	usage := d.usage
+	return Chunk{Usage: &usage}
 }
 
 func (d *messagesDecoder) decode(data []byte) ([]Chunk, bool, error) {
@@ -350,8 +380,11 @@ func (d *messagesDecoder) decode(data []byte) ([]Chunk, bool, error) {
 	}
 	switch ev.Type {
 	case "message_start":
-		if ev.Message != nil {
+		// Usage snapshots are emitted as they arrive, so an interrupted
+		// stream still meters the work reported so far.
+		if ev.Message != nil && ev.Message.Usage != nil {
 			d.addUsage(ev.Message.Usage)
+			return []Chunk{d.snapshot()}, false, nil
 		}
 	case "content_block_start":
 		if b := ev.ContentBlock; b != nil && b.Type == "tool_use" {
@@ -368,11 +401,20 @@ func (d *messagesDecoder) decode(data []byte) ([]Chunk, bool, error) {
 			return []Chunk{{Content: ev.Delta.Text}}, false, nil
 		case "input_json_delta":
 			if index, ok := d.tools[ev.Index]; ok && ev.Delta.PartialJSON != "" {
+				d.argsSeen[ev.Index] = true
 				return []Chunk{{ToolCalls: []ToolCallDelta{{Index: index, Arguments: ev.Delta.PartialJSON}}}}, false, nil
 			}
 		}
+	case "content_block_stop":
+		// A call without parameters streams no input; OpenAI clients expect
+		// a JSON object.
+		if index, ok := d.tools[ev.Index]; ok && !d.argsSeen[ev.Index] {
+			d.argsSeen[ev.Index] = true
+			return []Chunk{{ToolCalls: []ToolCallDelta{{Index: index, Arguments: "{}"}}}}, false, nil
+		}
 	case "message_delta":
 		d.addUsage(ev.Usage)
+		ev.CopilotUsage.apply(&d.usage)
 		if ev.Delta != nil && ev.Delta.StopReason != "" {
 			finish := "stop"
 			switch ev.Delta.StopReason {
@@ -383,16 +425,24 @@ func (d *messagesDecoder) decode(data []byte) ([]Chunk, bool, error) {
 			case "refusal":
 				finish = "content_filter"
 			}
-			usage := d.usage
-			return []Chunk{{FinishReason: finish, Usage: &usage}}, false, nil
+			chunk := d.snapshot()
+			chunk.FinishReason = finish
+			return []Chunk{chunk}, false, nil
+		}
+		if ev.Usage != nil || ev.CopilotUsage != nil {
+			return []Chunk{d.snapshot()}, false, nil
 		}
 	case "message_stop":
 		return nil, true, nil
 	case "error":
-		if ev.Error != nil {
-			return nil, true, ev.Error.toError(http.StatusInternalServerError)
+		var chunks []Chunk
+		if d.hasUsage {
+			chunks = []Chunk{d.snapshot()}
 		}
-		return nil, true, &Error{Status: http.StatusInternalServerError, Type: "server_error", Message: "Copilot stream failed"}
+		if ev.Error != nil {
+			return chunks, true, ev.Error.toError(http.StatusInternalServerError)
+		}
+		return chunks, true, &Error{Status: http.StatusInternalServerError, Type: "server_error", Message: "Copilot stream failed"}
 	}
 	return nil, false, nil
 }
