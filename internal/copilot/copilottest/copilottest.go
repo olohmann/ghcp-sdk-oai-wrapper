@@ -107,6 +107,7 @@ func NewServer(t testing.TB, models []Model, respond http.HandlerFunc) *Server {
 	mux.HandleFunc("POST /chat/completions", completion)
 	mux.HandleFunc("POST /responses", completion)
 	mux.HandleFunc("POST /v1/messages", completion)
+	mux.HandleFunc("POST /v1/messages/count_tokens", completion)
 	s.Server = httptest.NewServer(mux)
 	t.Cleanup(s.Close)
 	return s

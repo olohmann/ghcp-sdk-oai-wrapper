@@ -10,6 +10,7 @@ import (
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/copilot"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/discovery"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/handler"
+	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/native"
 	"github.com/olohmann/ghcp-sdk-oai-wrapper/internal/ollama"
 )
 
@@ -21,6 +22,8 @@ var publicPaths = []string{"/", "/healthz", "/metrics", "/api/version", "/models
 // activity log.
 var trackedPaths = map[string]string{
 	"/v1/chat/completions": "openai",
+	"/v1/responses":        "responses",
+	"/v1/messages":         "anthropic",
 	"/api/chat":            "ollama",
 	"/api/generate":        "ollama",
 }
@@ -32,9 +35,11 @@ type route struct {
 }
 
 // routeTable lists every API surface. Paths don't overlap: Ollama owns / and
-// /api/*, OpenAI /v1/*. Every route is described in the OpenAPI spec.
+// /api/*; OpenAI and Anthropic share /v1/*, with /v1/models serving both.
+// Every route is described in the OpenAPI spec.
 func routeTable(client *copilot.Client, cfg *config.Config, logger *slog.Logger) []route {
 	ollamaOpts := ollama.HandlerOptions{CompletionTimeout: cfg.CompletionTimeout}
+	nativeOpts := native.Options{Timeout: cfg.AgentCompletionTimeout, KeepAlive: cfg.SSEKeepAlive}
 	return []route{
 		{"/metrics", promhttp.Handler()},
 		{"/healthz", handler.Health()},
@@ -45,6 +50,11 @@ func routeTable(client *copilot.Client, cfg *config.Config, logger *slog.Logger)
 			handler.Options{CompletionTimeout: cfg.CompletionTimeout, SSEKeepAlive: cfg.SSEKeepAlive})},
 		{"/v1/models", handler.Models(client, logger)},
 		{"GET /v1/models/{id}", handler.Model(client, logger)},
+
+		// Native relays for agents: Codex (Responses) and Claude Code (Messages).
+		{"POST /v1/responses", native.Responses(client, logger, nativeOpts)},
+		{"POST /v1/messages", native.Messages(client, logger, nativeOpts)},
+		{"POST /v1/messages/count_tokens", native.CountTokens(client, logger)},
 
 		// Exactly "/": unknown paths must 404, not report "Ollama is running".
 		{"/{$}", ollama.Root(version)},

@@ -170,6 +170,11 @@ func (c *Client) setAPIBase(url string) {
 // is sent as X-Initiator. A 401 is retried once with a re-resolved token when
 // the token source can produce a new one.
 func (c *Client) do(ctx context.Context, method, path string, body []byte, accept, initiator string) (*http.Response, error) {
+	return c.doWith(ctx, method, path, body, accept, initiator, nil)
+}
+
+// doWith is do with extra request headers.
+func (c *Client) doWith(ctx context.Context, method, path string, body []byte, accept, initiator string, extra http.Header) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {
 		token, err := c.tokens.token(ctx)
 		if err != nil {
@@ -178,6 +183,11 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, accep
 		req, err := http.NewRequestWithContext(ctx, method, c.apiBase()+path, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
+		}
+		for k, vs := range extra {
+			for _, v := range vs {
+				req.Header.Add(k, v)
+			}
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Copilot-Integration-Id", integrationID)

@@ -3,8 +3,8 @@
   "info": {
     "title": "Copilot Model Bridge",
     "version": "__VERSION__",
-    "summary": "OpenAI- and Ollama-compatible APIs for GitHub Copilot models.",
-    "description": "One server offers the OpenAI Chat Completions API under `/v1` and the Ollama API under `/api`, both backed by the models of the signed-in GitHub Copilot account.\n\nWhen the server runs with `API_KEY`, every operation except the public ones (health, metrics, documentation, `/` and `/api/version`) needs the key as `Authorization: Bearer <key>` or `x-api-key: <key>`.\n\nThe model catalog changes as GitHub adds and retires models: list it with `GET /v1/models?all=true` or browse `/models`.",
+    "summary": "OpenAI-, Anthropic- and Ollama-compatible APIs for GitHub Copilot models.",
+    "description": "One server offers the OpenAI Chat Completions and Responses APIs and the Anthropic Messages API under `/v1`, and the Ollama API under `/api`, both backed by the models of the signed-in GitHub Copilot account.\n\nWhen the server runs with `API_KEY`, every operation except the public ones (health, metrics, documentation, `/` and `/api/version`) needs the key as `Authorization: Bearer <key>` or `x-api-key: <key>`.\n\nThe model catalog changes as GitHub adds and retires models: list it with `GET /v1/models?all=true` or browse `/models`.",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -28,6 +28,10 @@
     {
       "name": "OpenAI",
       "description": "OpenAI Chat Completions API. Point OpenAI clients at `<server>/v1`."
+    },
+    {
+      "name": "Agents",
+      "description": "Native APIs for coding agents, relayed to Copilot without translation: the OpenAI Responses API for Codex and the Anthropic Messages API for Claude Code. Only models of the matching family work: GPT models (and others with `/responses` in `endpoints`) for Responses, Claude models for Messages."
     },
     {
       "name": "Ollama",
@@ -705,6 +709,390 @@
               "application/json": {
                 "schema": {
                   "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/responses": {
+      "post": {
+        "tags": [
+          "Agents"
+        ],
+        "operationId": "createResponse",
+        "summary": "Create a response (OpenAI Responses API)",
+        "description": "Relayed to Copilot's Responses API. Requests are stateless: `store` must be false or absent and `previous_response_id` is not supported, so send the whole conversation (Codex does). Model IDs are those of `GET /v1/models`; the model must list `/responses` in `endpoints`. Streams receive `: keepalive` comments while the model is silent.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "model",
+                  "input"
+                ],
+                "additionalProperties": true,
+                "description": "An OpenAI Responses API request.",
+                "properties": {
+                  "model": {
+                    "type": "string"
+                  },
+                  "input": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object"
+                        }
+                      }
+                    ]
+                  },
+                  "instructions": {
+                    "type": "string"
+                  },
+                  "stream": {
+                    "type": "boolean"
+                  },
+                  "tools": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "reasoning": {
+                    "type": "object",
+                    "properties": {
+                      "effort": {
+                        "type": "string"
+                      },
+                      "summary": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "include": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "store": {
+                    "const": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The response object, or its server-sent events when `stream` is true.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "An OpenAI Responses API response object."
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "Responses API streaming events (`response.created` … `response.completed`). A failure after the stream started ends it with `response.failed`."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, e.g. a model without the Responses API.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key, or not signed in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Copilot rate limit or quota exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Copilot failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Timed out (`AGENT_COMPLETION_TIMEOUT`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAIError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "tags": [
+          "Agents"
+        ],
+        "operationId": "createMessage",
+        "summary": "Create a message (Anthropic Messages API)",
+        "description": "Relayed to Copilot's Messages API. The model must list `/v1/messages` in `endpoints` (Claude models). Streams receive `ping` events while the model is silent. Errors use Anthropic's shape.",
+        "parameters": [
+          {
+            "name": "anthropic-version",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Forwarded to Copilot."
+          },
+          {
+            "name": "anthropic-beta",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Forwarded to Copilot."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "model",
+                  "messages",
+                  "max_tokens"
+                ],
+                "additionalProperties": true,
+                "description": "An Anthropic Messages API request.",
+                "properties": {
+                  "model": {
+                    "type": "string",
+                    "description": "A Claude model ID; Anthropic-style IDs such as `claude-sonnet-5-5` or with a date suffix are accepted."
+                  },
+                  "messages": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "system": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object"
+                        }
+                      }
+                    ]
+                  },
+                  "max_tokens": {
+                    "type": "integer"
+                  },
+                  "stream": {
+                    "type": "boolean"
+                  },
+                  "tools": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "thinking": {
+                    "type": "object"
+                  },
+                  "output_config": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The message, or its server-sent events when `stream` is true.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "An Anthropic message object."
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "Messages API streaming events (`message_start` … `message_stop`). A failure after the stream started ends it with an `error` event."
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request, e.g. a model without the Messages API.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key, or not signed in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Copilot rate limit or quota exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Copilot failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Timed out (`AGENT_COMPLETION_TIMEOUT`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/messages/count_tokens": {
+      "post": {
+        "tags": [
+          "Agents"
+        ],
+        "operationId": "countMessageTokens",
+        "summary": "Count tokens (Anthropic Messages API)",
+        "parameters": [
+          {
+            "name": "anthropic-version",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Forwarded to Copilot."
+          },
+          {
+            "name": "anthropic-beta",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Forwarded to Copilot."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "model",
+                  "messages"
+                ],
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The token count.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "input_tokens"
+                  ],
+                  "properties": {
+                    "input_tokens": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnthropicError"
                 }
               }
             }
@@ -1707,6 +2095,33 @@
         "properties": {
           "error": {
             "type": "string"
+          }
+        }
+      },
+      "AnthropicError": {
+        "type": "object",
+        "required": [
+          "type",
+          "error"
+        ],
+        "properties": {
+          "type": {
+            "const": "error"
+          },
+          "error": {
+            "type": "object",
+            "required": [
+              "type",
+              "message"
+            ],
+            "properties": {
+              "type": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
           }
         }
       }

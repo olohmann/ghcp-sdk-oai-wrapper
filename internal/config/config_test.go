@@ -88,8 +88,10 @@ func TestListenAddr(t *testing.T) {
 func TestCompletionTimeoutAndKeepAlive(t *testing.T) {
 	t.Setenv("COMPLETION_TIMEOUT", "")
 	t.Setenv("SSE_KEEPALIVE_INTERVAL", "")
+	t.Setenv("AGENT_COMPLETION_TIMEOUT", "")
 	cfg := config.Load()
-	if cfg.CompletionTimeout != config.DefaultCompletionTimeout || cfg.SSEKeepAlive != config.DefaultSSEKeepAlive {
+	if cfg.CompletionTimeout != config.DefaultCompletionTimeout || cfg.SSEKeepAlive != config.DefaultSSEKeepAlive ||
+		cfg.AgentCompletionTimeout != config.DefaultAgentCompletionTimeout {
 		t.Fatalf("defaults: timeout=%s keepalive=%s", cfg.CompletionTimeout, cfg.SSEKeepAlive)
 	}
 

@@ -41,6 +41,9 @@ type Config struct {
 	// SSEKeepAlive is how long an OpenAI stream may stay silent before a
 	// keepalive comment is written. Zero disables keepalives.
 	SSEKeepAlive time.Duration
+	// AgentCompletionTimeout is the total budget of one request to the
+	// Responses or Messages API, whose agent turns run longer.
+	AgentCompletionTimeout time.Duration
 }
 
 // DefaultModel is the built-in fallback model: fast (sub-second time to first
@@ -50,24 +53,29 @@ const DefaultModel = "claude-haiku-5.5"
 // DefaultCompletionTimeout is the default total budget of one chat request.
 const DefaultCompletionTimeout = 5 * time.Minute
 
+// DefaultAgentCompletionTimeout is the default total budget of one Responses
+// or Messages request.
+const DefaultAgentCompletionTimeout = 30 * time.Minute
+
 // DefaultSSEKeepAlive is the default silence before an SSE keepalive comment.
 const DefaultSSEKeepAlive = 15 * time.Second
 
 // Load reads configuration from environment variables.
 func Load() *Config {
 	return &Config{
-		Host:              os.Getenv("HOST"),
-		Port:              envOrDefault("PORT", "8080"),
-		AdminAddr:         os.Getenv("ADMIN_ADDR"),
-		AdminToken:        os.Getenv("ADMIN_TOKEN"),
-		ExitWithParent:    os.Getenv("EXIT_WITH_PARENT") == "true",
-		APIKey:            os.Getenv("API_KEY"),
-		LogLevel:          strings.ToLower(envOrDefault("LOG_LEVEL", "info")),
-		GitHubToken:       os.Getenv("GITHUB_TOKEN"),
-		Mode:              strings.ToLower(os.Getenv("MODE")),
-		DefaultModel:      envOrDefault("DEFAULT_MODEL", DefaultModel),
-		CompletionTimeout: envPositiveDurationOrDefault("COMPLETION_TIMEOUT", DefaultCompletionTimeout),
-		SSEKeepAlive:      envDurationOrDefault("SSE_KEEPALIVE_INTERVAL", DefaultSSEKeepAlive),
+		Host:                   os.Getenv("HOST"),
+		Port:                   envOrDefault("PORT", "8080"),
+		AdminAddr:              os.Getenv("ADMIN_ADDR"),
+		AdminToken:             os.Getenv("ADMIN_TOKEN"),
+		ExitWithParent:         os.Getenv("EXIT_WITH_PARENT") == "true",
+		APIKey:                 os.Getenv("API_KEY"),
+		LogLevel:               strings.ToLower(envOrDefault("LOG_LEVEL", "info")),
+		GitHubToken:            os.Getenv("GITHUB_TOKEN"),
+		Mode:                   strings.ToLower(os.Getenv("MODE")),
+		DefaultModel:           envOrDefault("DEFAULT_MODEL", DefaultModel),
+		CompletionTimeout:      envPositiveDurationOrDefault("COMPLETION_TIMEOUT", DefaultCompletionTimeout),
+		SSEKeepAlive:           envDurationOrDefault("SSE_KEEPALIVE_INTERVAL", DefaultSSEKeepAlive),
+		AgentCompletionTimeout: envPositiveDurationOrDefault("AGENT_COMPLETION_TIMEOUT", DefaultAgentCompletionTimeout),
 	}
 }
 

@@ -247,17 +247,19 @@ func TestMiddlewarePreservesFlusherAndCancellation(t *testing.T) {
 
 func TestClientFromUserAgent(t *testing.T) {
 	for ua, want := range map[string]string{
-		"":                             "unknown",
-		"Raycast/1.98.0":               "Raycast",
-		"OpenAI/Python 2.3.0":          "OpenAI Python",
-		"OpenAI/JS 5.1.0":              "OpenAI JS",
-		"curl/8.7.1":                   "curl",
-		"Go-http-client/1.1":           "Go",
-		"python-httpx/0.28":            "Python",
-		"ollama-js/0.5":                "Ollama client",
-		"MyTool/1.0 (+https://x)":      "MyTool",
-		"<script>alert(1)</script>/1":  "scriptalert",
-		strings.Repeat("a", 100) + "/": strings.Repeat("a", 32),
+		"":                                       "unknown",
+		"Raycast/1.98.0":                         "Raycast",
+		"OpenAI/Python 2.3.0":                    "OpenAI Python",
+		"OpenAI/JS 5.1.0":                        "OpenAI JS",
+		"curl/8.7.1":                             "curl",
+		"Go-http-client/1.1":                     "Go",
+		"python-httpx/0.28":                      "Python",
+		"ollama-js/0.5":                          "Ollama client",
+		"claude-cli/2.1.332 (external, sdk-cli)": "Claude Code",
+		"codex_exec/0.172.0 (Mac OS 27.2.1; arm64) ghostty": "Codex",
+		"MyTool/1.0 (+https://x)":                           "MyTool",
+		"<script>alert(1)</script>/1":                       "scriptalert",
+		strings.Repeat("a", 100) + "/":                      strings.Repeat("a", 32),
 	} {
 		if got := ClientFromUserAgent(ua); got != want {
 			t.Errorf("ClientFromUserAgent(%q) = %q, want %q", ua, got, want)

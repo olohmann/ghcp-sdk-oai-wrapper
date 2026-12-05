@@ -386,7 +386,9 @@ func (d *responsesDecoder) decode(data []byte) ([]Chunk, bool, error) {
 	case "response.reasoning_summary_text.delta":
 		return []Chunk{{Reasoning: ev.Delta}}, false, nil
 	case "response.output_item.added":
-		if ev.Item == nil || ev.Item.Type != "function_call" {
+		// Custom tools (free-form input, e.g. Codex's apply_patch) only occur
+		// in relayed Responses requests; they are reported by name.
+		if ev.Item == nil || ev.Item.Type != "function_call" && ev.Item.Type != "custom_tool_call" {
 			return nil, false, nil
 		}
 		index := len(d.tools)

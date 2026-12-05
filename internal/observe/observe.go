@@ -513,6 +513,10 @@ func ClientFromUserAgent(ua string) string {
 		return "unknown"
 	case strings.Contains(l, "raycast"):
 		return "Raycast"
+	case strings.HasPrefix(l, "claude-cli/"), strings.HasPrefix(l, "claude-code"):
+		return "Claude Code"
+	case strings.HasPrefix(l, "codex"):
+		return "Codex"
 	case strings.Contains(l, "openai/python"), strings.Contains(l, "openai-python"):
 		return "OpenAI Python"
 	case strings.Contains(l, "openai/js"), strings.Contains(l, "openai-node"):
