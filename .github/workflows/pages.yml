@@ -7,6 +7,7 @@ on:
       - "site/**"
       - "docs/images/**"
       - "scripts/build-site.sh"
+      - "scripts/fetch-appcast.sh"
       - "scripts/check_site.py"
       - "scripts/test_check_site.py"
       - ".github/workflows/pages.yml"
@@ -16,6 +17,7 @@ on:
       - "site/**"
       - "docs/images/**"
       - "scripts/build-site.sh"
+      - "scripts/fetch-appcast.sh"
       - "scripts/check_site.py"
       - "scripts/test_check_site.py"
       - ".github/workflows/pages.yml"
@@ -42,6 +44,13 @@ jobs:
 
       - name: Stage and validate site
         run: bash scripts/build-site.sh "$RUNNER_TEMP/site"
+
+      # Until 2.0.0 moves the domain to olohmann/copilot-model-bridge, this
+      # site serves the feed of 2.0 builds (SUFeedURL), from that repository.
+      - name: Add the update feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/fetch-appcast.sh olohmann/copilot-model-bridge "$RUNNER_TEMP/site"
 
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
